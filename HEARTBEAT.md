@@ -7,6 +7,8 @@
 - [v3.4.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/v3.4.2) (Latest) и [linux-v0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2); `main` = `remote-limits` = `48d3cbf`; SHA ассетов сверены (decisions 2026-11-17, выпуск). VPS `ccl-sync update` → 0.5.2.
 - **Долг:** см. секцию ниже (дроссель/метка, частичное чтение, частичная запись Linux) + установщик падает на cron без шины systemd; ALSE на 0.4.5.
 - **Дальше:** развитие по PRD §8 (Linux-трей P1, звуки P2) или долги — по выбору владельца. Через месяц можно пересчитать свежесть по журналам (теперь хранятся ≥ 30 дней).
+- **Счётчики сессии 2026-11-17 (свод P25 → долги → выпуск):** delegations = 11 запусков + 2 продолжения (PM ×1 + продолжение; Sol: dev, dbg, dev2, ver1, test, rel + resume fix1; Astra-ревью ×3); yurka_direct_actions = 0 (микроправка REVIEW.md, 2 строки).
+- **24.11:** по вопросу владельца восстановлен учёт времени за 21–23.10 и 30.10–17.11 и доля подписок — по журналам VPS (`time.local.md`, процедура time-tracking); delegations = 0, yurka_direct_actions = 0.
 
 ## 🔁 Точка возобновления · 2026-11-17 ~12:30 UTC · долги из свода P25 сделаны, сборка 17 у владельца зелёная и установлена
 
