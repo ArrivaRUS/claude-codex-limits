@@ -669,12 +669,21 @@ struct CodexCredentialIO {
     var policy: () -> String
     var http: (String, String, [String: String], Data?, Double, Bool) -> SyncHTTPResult
     var emit: ([String: Any]) -> Void = { _ in }
+    var observeAccessFingerprint: ((String, SHA256.Digest) -> Void)? = nil
     static var live: CodexCredentialIO {
         precondition(!CommandLine.arguments.contains(where: { $0.contains("selftest") || $0.contains("preview") }), "selftest requires injected Codex IO")
         return CodexCredentialIO(authPath: CODEX_AUTH_PATH, now: { Date() }, policy: { credentialWritePolicy() },
             http: { requestHTTP($0, method: $1, headers: $2, body: $3, timeout: $4, noRedirects: $5) },
             emit: { _ = appendPollLog([$0]) })
     }
+}
+private func readCodexTokens(at path: String) -> [String: Any]? {
+    guard let data = FileManager.default.contents(atPath: path), data.count <= 8 * 1024 * 1024,
+          let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+    return root["tokens"] as? [String: Any]
+}
+private func codexAccessFingerprint(_ token: String) -> SHA256.Digest {
+    SHA256.hash(data: Data(token.utf8))
 }
 private func persistCodexTokens(_ replacement: [String: Any], expectedAccess: String, expectedRefresh: String,
                                 io: CodexCredentialIO) -> String? {
@@ -708,11 +717,11 @@ private func persistCodexTokens(_ replacement: [String: Any], expectedAccess: St
 }
 func codexAccessToken(io supplied: CodexCredentialIO? = nil) -> (credential: (token: String, account: String)?, failure: LimitData?) {
     let io = supplied ?? .live
-    guard let data = FileManager.default.contents(atPath: io.authPath), data.count <= 8 * 1024 * 1024,
-          let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          let tokens = root["tokens"] as? [String: Any], let acc = tokens["account_id"] as? String,
+    guard let tokens = readCodexTokens(at: io.authPath), let acc = tokens["account_id"] as? String,
           let at = tokens["access_token"] as? String else { return (nil, LimitData(error: "no CLI sign-in", auth: .loggedOut)) }
     let identity = acc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var attemptedAccess = at
+    defer { io.observeAccessFingerprint?(identity, codexAccessFingerprint(attemptedAccess)) }
     func owned(_ result: LimitData) -> LimitData { var value = result; value.localAccountId = identity; return value }
     if let exp = jwtExp(at), exp > io.now().timeIntervalSince1970 { return ((at, acc), nil) }
     guard ["guarded", "legacy"].contains(io.policy()) else {
@@ -733,6 +742,7 @@ func codexAccessToken(io supplied: CodexCredentialIO? = nil) -> (credential: (to
     if let failure = persistCodexTokens(replacement, expectedAccess: at, expectedRefresh: rt, io: io) {
         var result = LimitData(error: failure); result.failureKind = "credentials"; return (nil, owned(result))
     }
+    attemptedAccess = newAccess
     return ((newAccess, acc), nil)
 }
 
@@ -768,11 +778,11 @@ func loadCodexCache() -> LimitData? {
 
 /// Codex limits. `live` (panel-open / manual refresh) hits the ChatGPT backend;
 /// otherwise uses the freshest of the local rollout files and the last cached reading.
-func fetchCodex(live: Bool) -> LimitData {
+func fetchCodex(live: Bool, io: CodexCredentialIO? = nil) -> LimitData {
     guard productEnabled("codex") else { return LimitData(present: false) }
     if live {
         let identity = readLocalAccountIds(products: ["codex"])["codex"]
-        let result = codexUsageLive()
+        let result = codexUsageLive(io: io)
         if result.apiFresh { return result }
         guard let identity = identity, result.localAccountId == identity,
               readLocalAccountIds(products: ["codex"])["codex"] == identity else { return result }
@@ -9014,9 +9024,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var autoStates = loadAutoPollStates()
     private var remoteAutoActivity = RemoteAutoActivity()
     private var c4NextCoordinationRead: Double = 0
+    private var c4NextStandaloneCredentialCheck: Double = 0
     private var c4LastManualRead: Double?
     private var c4MirroredLocalId = UserDefaults.standard.string(forKey: "c4AutoPollAccountId")
     private var c4ActiveController: C4TickController? // accessed only on c4PollQueue
+    // Only c4PollQueue accesses these process-local values.
+    private var c4LastCredentialProbe: TimeInterval?
+    private var c4AttemptedAccess: [String: SHA256.Digest] = [:]
     var activityTimer: Timer?
     var availableUpdate: (version: String, url: String)?   // set by auto/manual checks
     var updateTimer: Timer?
@@ -9322,6 +9336,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Cached foreign cards cannot hide a still-local CLI login while GitHub is off.
                 manualProducts.insert("codex")
             }
+            if (only == nil || only == "codex"), productEnabled("codex"), !manualProducts.contains("codex"),
+               let id = readLocalAccountIds(products: ["codex"])["codex"],
+               c4ProductionStore.state(id).status == "expired" {
+                // An expired local login may not have an account-bound reading in the panel yet.
+                manualProducts.insert("codex")
+            }
             if !(manualProducts.contains("codex") && (only == nil || only == "codex")) && (only == nil || views.contains(where: { $0.product == only && !$0.isLocal })) {
                 remoteManualRefresh?.request()
             }
@@ -9391,7 +9411,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var refresh = quotaState("codex")
         let currentId = scheduled ? readLocalAccountIds(products: ["codex"])["codex"] : nil
         let switched = currentId.map { c4MirroredLocalId != nil && c4MirroredLocalId != $0 } ?? false
-        if scheduled && ((coordinating && now < c4NextCoordinationRead) || (!switched && now < scheduledAt("codex"))) { return }
+        if scheduled && coordinating && now < c4NextCoordinationRead { return }
+        let scheduleDue = !scheduled || switched || now >= scheduledAt("codex")
+        let credentialCheckAt = coordinating ? c4NextCoordinationRead : c4NextStandaloneCredentialCheck
+        let checkCredentials = scheduled && !switched && now >= credentialCheckAt
+            && (currentId.map { c4ProductionStore.state($0).status == "expired" } ?? false)
+        guard scheduleDue || checkCredentials else { return }
         let admission = refresh.admitCoordination(now: now)
         quotaStates["codex"] = refresh
         guard case .start = admission, let ticket = refresh.flight else { return }
@@ -9399,6 +9424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // A B2 skip leaves the attempt untouched. A separate reader cadence stops
         // an already-due Auto state from rescheduling a GET every 50 milliseconds.
         c4NextCoordinationRead = coordinating ? now + 600 : 0
+        if !coordinating { c4NextStandaloneCredentialCheck = now + 600 }
         let fixedInterval = interval, automatic = autoPollEnabled()
         let mirror = autoStates["codex"] ?? AutoPollState(), mirrorId = c4MirroredLocalId
         c4PollQueue.async { [weak self] in
@@ -9417,6 +9443,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var state = c4ProductionStore.state(localId, initial: initial)
             if automatic && mirrorId == localId { state.poll.interval = mirror.interval }
             if !automatic { state.poll.interval = normalizedPollInterval(fixedInterval) }
+            let changedAccess = checkCredentials && currentId == localId && state.status == "expired"
+                ? self.c4ChangedAccessFingerprint(localId: localId) : nil
+            let complete: (AutoPollState?) -> Void = { [weak self] poll in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    var refresh = self.quotaState("codex")
+                    _ = refresh.complete(ticket, retryAfter: poll?.serverRetryAt); self.quotaStates["codex"] = refresh
+                    self.c4NextCoordinationRead = GitHubSync.shared.ui.phase == .on ? Date().timeIntervalSince1970 + 600 : 0
+                    if !scheduled, case .reading? = c4CodexManualPhase { c4CodexManualPhase = .failed }
+                    self.saveAutoStates()
+                    if let last = self.last { self.render(last.0, last.1) }
+                }
+            }
+            guard scheduleDue || changedAccess != nil || currentId != localId else { complete(state.poll); return }
             let passId = UUID()
             let dependencies = C4TickDependencies(clock: { Date() }, read: { callback in
                 GitHubSync.shared.syncNow(mode: .full, deferWrite: true, passId: passId) { outcome in
@@ -9435,7 +9475,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.saveAutoStates()
                 }
                 return true
-            }, fetch: { fetchCodex(live: true) }, emit: { event in
+            }, fetch: { [weak self] in
+                // Consume the recovery only when the pass reaches credential
+                // acquisition. Record the actual token if it changed during the pass.
+                if let changedAccess = changedAccess { self?.c4AttemptedAccess[localId] = changedAccess }
+                var io = CodexCredentialIO.live
+                // Automatic recovery can spend a usage GET, never a token refresh.
+                if changedAccess != nil { io.policy = { "never" } }
+                io.observeAccessFingerprint = { id, digest in
+                    if id == localId { self?.c4AttemptedAccess[id] = digest }
+                }
+                return fetchCodex(live: true, io: io)
+            }, emit: { event in
                 _ = appendPollLog([event])
             }, armTimeout: { seconds, action in
                 c4PollQueue.asyncAfter(deadline: .now() + seconds, execute: action)
@@ -9468,20 +9519,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                syncPhase: { GitHubSync.shared.ui.phase })
             let controller = C4TickController(state: state, myId: GitHubSync.shared.machineId, localId: localId, dependencies: dependencies)
             self.c4ActiveController = controller
-            controller.tick(manual: !scheduled) { [weak self, weak controller] in
-                guard let self = self else { return }
-                let poll = controller?.state.poll
-                self.c4ActiveController = nil
-                DispatchQueue.main.async {
-                    var refresh = self.quotaState("codex")
-                    _ = refresh.complete(ticket, retryAfter: poll?.serverRetryAt); self.quotaStates["codex"] = refresh
-                    self.c4NextCoordinationRead = GitHubSync.shared.ui.phase == .on ? Date().timeIntervalSince1970 + 600 : 0
-                    if !scheduled, case .reading? = c4CodexManualPhase { c4CodexManualPhase = .failed }
-                    self.saveAutoStates()
-                    if let last = self.last { self.render(last.0, last.1) }
-                }
+            controller.tick(manual: !scheduled, credentialsChanged: changedAccess != nil) { [weak self, weak controller] in
+                complete(controller?.state.poll)
+                self?.c4ActiveController = nil
             }
         }
+    }
+
+    private func c4ChangedAccessFingerprint(localId: String) -> SHA256.Digest? {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let previous = c4LastCredentialProbe, uptime - previous < 60 { return nil }
+        c4LastCredentialProbe = uptime
+        let io = CodexCredentialIO.live
+        guard let tokens = readCodexTokens(at: io.authPath),
+              let id = tokens["account_id"] as? String, id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == localId,
+              let token = tokens["access_token"] as? String, !token.isEmpty else { return nil }
+        let digest = codexAccessFingerprint(token)
+        // A missing baseline after restart permits one attempt with the current token.
+        return digest == c4AttemptedAccess[localId] ? nil : digest
     }
 
     private func cacheQuotaCompletion(_ product: String, response: LimitData, previous: LimitData,

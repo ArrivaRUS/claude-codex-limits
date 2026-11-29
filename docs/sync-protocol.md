@@ -642,11 +642,12 @@ The optional root `captions` object maps that key to `{"text": "Team", "setAt": 
   future; a future-only account remains visible but has no pace/forecast.
   Status is resolved separately from values, using the latest remote `attemptAt` (or `asOf` if absent) among records
   not dated more than 5 minutes in the future (all records if none qualifies).
-  On a merged local card with a remote reading, the display clears a local `pollFailed`/error and its retry action
-  only when its attempt time is known and `attemptAt ≤` the selected successful `asOf` (C5-20). A newer local
-  failure, unknown attempt time, error without `pollFailed`, or local-only card keeps its previous warning/retry
-  behavior. This changes the display copy, not the saved polling state or coordination. Source dots retain each
-  machine's own reading time, including after restart from an account-bound local cache (C5-19).
+  On a merged local card with a successful remote reading for the same label, the display clears a local
+  `pollFailed` or expired sign-in and its warning/action when the attempt time is known and
+  `attemptAt ≤` the selected successful `asOf` (C5-20). A newer failure, an unknown attempt time, another error
+  without `pollFailed`, or a local-only card keeps its warning/action. Saved polling state and coordination
+  keep the local failure. Source dots retain each machine's own reading time, including after restart from an
+  account-bound local cache (C5-19).
   **Projection mismatch:** if a product's root `days` ≠ Σ its `accounts[*].days` + `unattributedDays[product]`, the
   whole root usage of that product is treated as unattributed and that product's account `days` are **not** added —
   no double count. A remote `retryUntil` is displayed only up to its record's attempt time (or `asOf`) + 24 h; without
@@ -681,13 +682,14 @@ The optional root `captions` object maps that key to `{"text": "Team", "setAt": 
   the record **not alive**, with no fallback to `updated`. It governs only poll suppression and the tie-break (§decide),
   never how a card is shown.
   Links on remote cards are product constants, never taken from the file.
-- **Coordination trust boundary:** the B2 decision may only **postpone** my polling relative to my current
-  Auto/fixed schedule. macOS separately uses fresh successful peer readings of the same account to detect Auto
-  activity: only a fresh read, `status = ok`, and `now − 900 s ≤ asOf ≤ now` with comparable values qualify.
+- **Coordination trust boundary:** for ordinary polling, the B2 decision may only **postpone** my polling relative
+  to my current Auto/fixed schedule. macOS separately uses fresh successful peer readings of the same account to
+  detect Auto activity: only a fresh read, `status = ok`, and `now − 900 s ≤ asOf ≤ now` with comparable values qualify.
   Growth of at least 1 percentage point per 15 minutes restores the 900 s interval; the first sample establishes
   a baseline and reset windows do not count as growth. It does not rewrite my last attempt/failure state or bypass
   B2 and Retry-After. This display/Auto path is not a new B2 permission to poll.
-  Coordination runs only when my own schedule is due; it considers other machines' records for my `(product, label)`.
+  Coordination considers other machines' records for my `(product, label)` when my own schedule is due or macOS
+  Codex is eligible for sign-in recovery (below).
   Below, `now` is local time, `I` my interval, `I′` the other record's `schedule.interval` if it is one of 900 · 1800 ·
   3600 · 14400, otherwise 14400. All bounds are in seconds.
   - **Liveness** (the record takes part in coordination at all): its file's `lastSeenAt` is present, parsable and within
@@ -729,7 +731,16 @@ The optional root `captions` object maps that key to `{"text": "Team", "setAt": 
     `machine.id` fails the form never tie-breaks, but every other rule still applies to it; readers do **not** drop
     such files for coordination (a Mac id may be upper-case, fixtures may be shorter than 8 chars).
   - Manual refresh: only `retry_after` and `remote_attempt` apply (≥ 960 s after another machine's `attemptAt`, never
-    before any `retryUntil`), plus my own ≥ 900 s floor.
+    before any `retryUntil`), plus my own ≥ 900 s floor. macOS keeps a 30 s manual-read cooldown.
+  - **macOS Codex sign-in recovery.** While the local account is `expired`, a coordinated manual refresh or a
+    scheduled pass that detects a changed access token can poll ahead of the local schedule and bypass `remote_attempt`,
+    `fresh_remote` and `tie_break`. The manual-read cooldown and both local and accepted remote Retry-After still
+    apply. The scheduled check runs on the 10 min cadence, with a minimum 60 s between fingerprint reads.
+    The fingerprint of the last attempted token stays in process memory, per account. Each change allows one
+    scheduled recovery attempt (at most one usage GET, with read-only credentials). Restarting with an expired
+    account allows one attempt with the current token.
+    Waking or changing networks preserves the remembered fingerprint. The published `schedule.nextAt` remains
+    the published attempt time plus its interval.
 - **Clocks.** Skew = GitHub's `Date` header − local time, sampled **once per pass**: the first GitHub response of the
   pass that carries a valid `Date` (errors included); the session opens, writes and a reopen of that pass share the
   sample. It is kept in `sync-state.json` as `clockSkew` (seconds, signed) and `clockSkewAt` (local epoch of the

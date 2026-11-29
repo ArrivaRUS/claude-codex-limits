@@ -3,7 +3,7 @@ import CoreFoundation
 import CryptoKit
 import Darwin
 
-// B2 mirrors linux/ccl/coordination.py. No clocks, preferences or I/O are hidden here.
+// B2 mirrors linux/ccl/coordination.py for ordinary polls. No clocks, preferences or I/O are hidden here.
 private let c4Steps: [Double] = [900, 1800, 3600, 14400]
 func c4Number(_ value: Any?) -> Double? {
     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -64,7 +64,7 @@ private func c4RemoteRetry(now: Double, saved: Any?, records: [[String: Any]], l
     return (retry, [])
 }
 func coordinationDecide(now suppliedNow: Double, mine: [String: Any], remote: [[String: Any]], myId: String,
-                        tieWait: [Any]? = nil) -> [String: Any] {
+                        tieWait: [Any]? = nil, recoveringSignIn: Bool = false) -> [String: Any] {
     let now = suppliedNow.isFinite ? suppliedNow : 0, interval = c4Interval(mine["interval"])
     let records = coordinationRecords(now: now, remote: remote, myId: myId)
     let last = c4Number(mine["last_attempt"])
@@ -80,6 +80,7 @@ func coordinationDecide(now suppliedNow: Double, mine: [String: Any], remote: [[
     let server = c4Number(mine["server_until"])
     let remoteUntil = retry.map { min($0["until"]!, $0["firstSeenAt"]! + 86400) }
     if server.map({ now < $0 }) == true || remoteUntil.map({ now < $0 }) == true { return result("retry_after", remembered) }
+    if recoveringSignIn { return result(nil, nil) }
     if records.contains(where: { c4Number($0["attemptAt"]).map { now - $0 < 960 } == true }) { return result("remote_attempt", remembered) }
     let manual = (mine["manual"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
     if !manual {
@@ -295,6 +296,7 @@ final class C4TickController {
     private var phase: UUID?
     private var manualReadAt: Date?
     private var originalPoll: AutoPollState?
+    private var recoveringSignIn = false
     var remoteRetry: [String: Double]? { state.remoteRetry }
     var tieWait: [Any]? { if let m = state.tieMachine, let t = state.tieNextAt { return [m, t] }; return nil }
     var publishFailures: Int { state.publishFailures }
@@ -320,7 +322,7 @@ final class C4TickController {
             self.phase = nil; body(outcome)
         }
     }
-    func tick(manual: Bool = false, completion: @escaping () -> Void = {}) {
+    func tick(manual: Bool = false, credentialsChanged: Bool = false, completion: @escaping () -> Void = {}) {
         guard flight == nil else { skip("busy"); completion(); return }
         let id = UUID(); flight = id
         if let rollback = state.rollbackLastAttempt {
@@ -333,7 +335,9 @@ final class C4TickController {
             guard io.save(state) else { skip("state_unsaved"); finish(id, completion); return }
         }
         originalPoll = state.poll
-        if io.syncPhase() != .on {
+        let coordinating = io.syncPhase() == .on
+        recoveringSignIn = state.status == "expired" && (credentialsChanged || (manual && coordinating))
+        if !coordinating {
             localPoll(id, manual: manual, coordinated: false, completion: completion); return
         }
         if manual, let readAt = manualReadAt, io.clock().timeIntervalSince(readAt) < 30 {
@@ -341,11 +345,13 @@ final class C4TickController {
         }
         if manual { manualReadAt = io.clock() }
         let interval = manual && !state.poll.failed ? 900 : state.poll.interval
-        let due = (state.poll.lastAttempt == 0 || now - state.poll.lastAttempt >= interval) && now >= (state.poll.serverRetryAt ?? 0)
+        let due = recoveringSignIn || ((state.poll.lastAttempt == 0 || now - state.poll.lastAttempt >= interval)
+            && now >= (state.poll.serverRetryAt ?? 0))
         let previousFailures = state.publishFailures
         let interruptedDay = (previousFailures >= 1 || state.pendingAttempt) && state.poll.lastAttempt > 0
             && now - state.poll.lastAttempt >= max(state.poll.interval, 86400)
-        if due && io.canPollWithoutRead() && (previousFailures >= 3 || (previousFailures + 1 >= 3 && state.pendingAttempt) || interruptedDay) {
+        if !recoveringSignIn && due && io.canPollWithoutRead()
+            && (previousFailures >= 3 || (previousFailures + 1 >= 3 && state.pendingAttempt) || interruptedDay) {
             let decision = decide(now: now, manual: manual, remote: [])
             if decision["action"] as? String == "poll" {
                 state.poll.begin(now); state.pendingAttempt = true; state.attemptKind = manual ? "manual" : "auto"
@@ -433,7 +439,8 @@ final class C4TickController {
     private func decide(now: Double, manual: Bool, remote: [[String: Any]]) -> [String: Any] {
         var mine: [String: Any] = ["interval": state.poll.interval, "last_attempt": state.poll.lastAttempt, "manual": manual]
         mine["server_until"] = state.poll.serverRetryAt; mine["remote_retry"] = state.remoteRetry
-        let value = coordinationDecide(now: now, mine: mine, remote: remote, myId: myId, tieWait: tieWait)
+        let value = coordinationDecide(now: now, mine: mine, remote: remote, myId: myId, tieWait: tieWait,
+                                       recoveringSignIn: recoveringSignIn)
         state.remoteRetry = value["remote_retry"] as? [String: Double]
         let pair = value["tie_wait"] as? [Any]
         state.tieMachine = pair?.first as? String; state.tieNextAt = pair.flatMap { $0.count == 2 ? c4Number($0[1]) : nil }
@@ -442,11 +449,13 @@ final class C4TickController {
     }
     private func nextAt(now: Double, manual: Bool, remote: [[String: Any]]) -> Double {
         let interval = manual && !state.poll.failed ? 900 : state.poll.interval
-        var next = state.poll.lastAttempt == 0 ? now : state.poll.lastAttempt + interval
+        var next = recoveringSignIn || state.poll.lastAttempt == 0 ? now : state.poll.lastAttempt + interval
         next = max(next, state.poll.serverRetryAt ?? 0)
         if let r = state.remoteRetry, let until = r["until"], let first = r["firstSeenAt"] { next = max(next, min(until, first + 86400)) }
-        for r in coordinationRecords(now: now, remote: remote, myId: myId) {
-            if let attempt = c4Number(r["attemptAt"]) { next = max(next, attempt + 960) }
+        if !recoveringSignIn {
+            for r in coordinationRecords(now: now, remote: remote, myId: myId) {
+                if let attempt = c4Number(r["attemptAt"]) { next = max(next, attempt + 960) }
+            }
         }
         return next
     }
@@ -486,15 +495,17 @@ final class C4TickController {
         }
     }
 
-    /// GET outage retains already accepted B2 retry; standalone macOS uses only its own B1.
+    /// GET outages and sign-in recovery retain an already accepted B2 retry.
     private func localPoll(_ id: UUID, manual: Bool, coordinated: Bool, eligible: Bool = true,
                            completion: @escaping () -> Void) {
         let now = io.clock().timeIntervalSince1970
         let interval = manual && !state.poll.failed ? 900 : state.poll.interval
-        let ownNext = max(state.poll.lastAttempt == 0 ? now : state.poll.lastAttempt + interval, state.poll.serverRetryAt ?? 0)
+        let scheduled = recoveringSignIn || state.poll.lastAttempt == 0 ? now : state.poll.lastAttempt + interval
+        let ownNext = max(scheduled, state.poll.serverRetryAt ?? 0)
         let ownEligible = eligible && now >= ownNext
-        let decision = coordinated && ownEligible ? decide(now: now, manual: manual, remote: []) : [:]
-        if !ownEligible || (coordinated && decision["action"] as? String != "poll") {
+        let checkRemoteRetry = coordinated || recoveringSignIn
+        let decision = checkRemoteRetry && ownEligible ? decide(now: now, manual: manual, remote: []) : [:]
+        if !ownEligible || (checkRemoteRetry && decision["action"] as? String != "poll") {
             guard io.save(state) else { skip("state_unsaved"); finish(id, completion); return }
             let reason = now < (state.poll.serverRetryAt ?? 0) ? "retry_after"
                 : !eligible || now < ownNext ? "not_due" : decision["reason"] as? String ?? "not_due"
