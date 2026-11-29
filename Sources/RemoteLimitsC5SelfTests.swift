@@ -4,7 +4,8 @@ import Foundation
 // Requirements: test-plan C5-01/02; plans C5; UX §2/§9.3; protocol captions,
 // latest-setAt and text safety; C5 scope D4b/D5/D6 agreed with coordinator.
 // Isolation 006/011/013: pure models only, explicit clocks and fake waits. The
-// sole file read is the shared golden fixture. Only RAM-backed test defaults; no credentials,
+// only file reads are the shared golden fixtures and an isolated C4 publisher fixture.
+// Only RAM-backed test defaults; no credentials,
 // Keychain helpers, network, real timers, AppKit initialization or user logs.
 // The settings-height vectors have lastError=nil, avoiding CoreText measuring.
 // These checks do not establish actual system-prompt lifetime or native UI fit.
@@ -975,6 +976,87 @@ private func c5C520(_ check: C5Check) {
     }
 }
 
+private func k343ExpiredCard(_ check: C5Check) {
+    let id = "k343-codex-account", gist = "k343-fixture-gist"
+    let label = accountLabel(product: "codex", localId: id, gistId: gist)
+    let ownAt = C5_NOW.addingTimeInterval(-14400), peerAt = C5_NOW.addingTimeInterval(-300)
+    let oldAttempt = C5_NOW.addingTimeInterval(-3600), reset = C5_NOW.addingTimeInterval(86400)
+    let zone = TimeZone(secondsFromGMT: 0)!, sync = ReaderSyncState(phase: .on, lastReadOkAt: C5_NOW)
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ccl-k343-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let path = directory.appendingPathComponent("publisher.json").path
+    let store = C4PublisherStore(path: path)
+    var state = C4TickState()
+    state.status = "expired"
+    state.expiredReason = "cli_refresh_pending"
+    state.poll.lastAttempt = oldAttempt.timeIntervalSince1970
+    state.snapshot = try? JSONSerialization.data(withJSONObject: ld2dict(
+        LimitData(weekly: 45, weeklyReset: reset, plan: "pro", asOf: ownAt)))
+    let saved = store.save(state, id: id)
+    let before = FileManager.default.contents(atPath: path)
+    let restored = C4PublisherStore(path: path).state(id)
+
+    let cases: [(number: Int, name: String, attempt: Date?, hasPeer: Bool, hasReading: Bool, hide: Bool)] = [
+        (19, "older", oldAttempt, true, true, true),
+        (20, "equal", peerAt, true, true, true),
+        (21, "newer than asOf", peerAt.addingTimeInterval(30), true, true, false),
+        (22, "unknown", nil, true, true, false),
+        (23, "local only", ownAt, false, false, false),
+        (24, "non-finite", Date(timeIntervalSince1970: -Double.infinity), true, true, false),
+        (25, "peer without reading", ownAt, true, false, false)
+    ]
+    for test in cases {
+        var poll = restored.poll
+        poll.lastAttempt = test.attempt?.timeIntervalSince1970 ?? 0
+        var own = withPollStatus(c4StoredReading(restored), state: poll, next: C5_NOW)
+        // Normally withPollStatus filters out non-finite times before resolution.
+        // Give the resolver a malformed input as well to cover its own guard.
+        if let attempt = test.attempt, !attempt.timeIntervalSince1970.isFinite { own.pollAttemptAt = attempt }
+        own.failureKind = "auth"
+        own.httpStatus = 401
+
+        var peer = RemoteAccount(product: "codex", label: label, status: "ok")
+        peer.machineId = "k343-vps"; peer.machineName = "vps"; peer.machineLastSeenAt = C5_NOW
+        peer.attemptAt = peerAt.addingTimeInterval(60)
+        if test.hasReading {
+            peer.asOf = peerAt
+            peer.windows = RemoteWindows(weekly: RemoteWindow(pct: 65, resetAt: reset))
+            peer.schedule = RemoteSchedule(mode: "auto", interval: 900)
+        }
+        var cache = SyncRemoteCache(); cache.labelKey = accountLabelKey(gistId: gist)
+        cache.accounts = test.hasPeer ? [peer] : []
+        let local = (LimitData(present: false), own)
+        let frame = remoteAccountFrame(local: local, localIds: ["codex": id], remote: cache, hidden: [], menu: [:],
+            sync: sync, now: C5_NOW, localMachineName: "macbook", localMachineId: "k343-mac")
+        for language in ["ru", "en"] {
+            let matches = withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) { () -> Bool in
+                let views = simpleCardViews(local.0, local.1)
+                guard views.count == 1, let view = views.first, view.isLocal, view.label == label,
+                      view.data.asOf == (test.hasReading ? peerAt : ownAt),
+                      view.data.weekly == (test.hasReading ? 65.0 : 45.0), view.data.weeklyReset == reset,
+                      view.data.source?.machineId == (test.hasReading ? peer.machineId : nil) else { return false }
+                let status = simpleCardStatus(view, now: C5_NOW, language: language)
+                let action = quotaActionID(status.feedback, product: "codex")
+                if test.hide {
+                    return view.data.auth == .ok && view.data.error == nil && view.data.expiredReason == nil
+                        && view.data.failureKind == nil && view.data.httpStatus == nil && !view.data.pollFailed
+                        && status.showsResetRows && action == nil
+                }
+                return view.data.auth == .expired && view.data.error == "expired" && !view.data.pollFailed
+                    && view.data.expiredReason == "cli_refresh_pending" && view.data.failureKind == "auth"
+                    && view.data.httpStatus == 401 && status.showsSnapshotWarning && action == "restorequota:codex"
+                    && status.feedback.actionTitle == (language == "en" ? "Restore access" : "Восстановить доступ")
+            }
+            check(matches, "K343-\(test.number) \(language)/\(test.name): Codex card sign-in action and selected reading")
+        }
+    }
+    let after = C4PublisherStore(path: path).state(id)
+    check(saved && before != nil && before == FileManager.default.contents(atPath: path)
+          && after.status == "expired" && after.expiredReason == state.expiredReason
+          && after.poll.lastAttempt == state.poll.lastAttempt && after.snapshot == state.snapshot,
+          "K343-26 rendering leaves the saved expired poll state intact")
+}
+
 // C5-21…23: owner decisions 2026-11-01. Production row/height/money models,
 // explicit language, clock and in-memory usage only; registered before AppKit.
 private func c5C521(_ check: C5Check) {
@@ -1230,7 +1312,7 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) {
     c5C513(check)
     c5C515(check); withoutActuallyEscaping(check) { c5C516($0) }; c5C517(check); c5C518(check)
     c5C519(check)
-    c5C520(check)
+    c5C520(check); k343ExpiredCard(check)
     c5C521(check); c5C522(check); c5C523(check)
     c5C524(check)
 }
