@@ -1055,6 +1055,114 @@ private func k343ExpiredCard(_ check: C5Check) {
           && after.status == "expired" && after.expiredReason == state.expiredReason
           && after.poll.lastAttempt == state.poll.lastAttempt && after.snapshot == state.snapshot,
           "K343-26 rendering leaves the saved expired poll state intact")
+    k343ObservedExpiredCards(check, publisherPath: directory.appendingPathComponent("observed-publisher.json").path)
+}
+
+private func k343ObservedExpiredCards(_ check: C5Check, publisherPath: String) {
+    guard let defaults = UserDefaults.standard as? MemorySelfTestDefaults else {
+        check(false, "K343-27 observed expiry requires isolated preferences"); return
+    }
+    let savedArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    var arguments = savedArguments
+    // Exercise the ordinary Auto-state key without masking writes behind the argument domain.
+    arguments.removeValue(forKey: "autoPollState")
+    defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+    let savedAuto = defaults.object(forKey: "autoPollState")
+    defer {
+        defaults.set(savedAuto, forKey: "autoPollState")
+        defaults.setVolatileDomain(savedArguments, forName: UserDefaults.argumentDomain)
+    }
+
+    let gist = "k343-observed-gist", publisher = C4PublisherStore(path: publisherPath)
+    let ownAt = C5_NOW.addingTimeInterval(-14400), peerAt = C5_NOW.addingTimeInterval(-300)
+    let oldAttempt = peerAt.addingTimeInterval(-60), newAttempt = peerAt.addingTimeInterval(30)
+    let reset = C5_NOW.addingTimeInterval(86400), next = C5_NOW.addingTimeInterval(900)
+    let zone = TimeZone(secondsFromGMT: 0)!, sync = ReaderSyncState(phase: .on, lastReadOkAt: C5_NOW)
+    let cases: [(number: Int, product: String, attempt: Date, hide: Bool)] = [
+        (27, "codex", oldAttempt, true), (28, "codex", newAttempt, false),
+        (29, "claude", oldAttempt, true), (30, "claude", newAttempt, false)
+    ]
+    for test in cases {
+        let id = "k343-observed-" + test.product
+        let label = accountLabel(product: test.product, localId: id, gistId: gist)
+        let previous = LimitData(weekly: 45, weeklyReset: reset, asOf: ownAt, apiFresh: true)
+        let expired = LimitData(error: "synthetic expiry", auth: .expired, expiredReason: "cli_refresh_pending",
+                                failureKind: "auth", httpStatus: 401)
+        let completed = quotaSelectSnapshot(expired, previous: previous)
+        let attempt = test.attempt.timeIntervalSince1970
+        var poll = AutoPollState()
+        poll.begin(ownAt.timeIntervalSince1970)
+        poll.observe(previous, now: ownAt.timeIntervalSince1970)
+        let wasHealthy = !poll.failed
+        poll.begin(attempt - 1)
+        // Codex observes the provider result. Claude observes the selected fallback.
+        poll.observe(test.product == "codex" ? expired : completed, now: attempt)
+        let storedAuto = try? JSONEncoder().encode([test.product: poll])
+        defaults.set(storedAuto, forKey: "autoPollState")
+
+        var storedPublisher: Data? = nil
+        if test.product == "codex" {
+            var state = C4TickState(poll: poll)
+            state.status = "expired"; state.expiredReason = expired.expiredReason
+            state.snapshot = try? JSONSerialization.data(withJSONObject: ld2dict(previous))
+            if publisher.save(state, id: id) { storedPublisher = FileManager.default.contents(atPath: publisherPath) }
+        }
+        let own = withPollStatus(completed, state: loadAutoPollStates()[test.product], next: next)
+        let empty = LimitData(present: false)
+        let local = test.product == "claude" ? (own, empty) : (empty, own)
+        var peer = RemoteAccount(product: test.product, label: label, status: "ok")
+        peer.machineId = "k343-observed-vps"; peer.machineName = "vps"; peer.machineLastSeenAt = C5_NOW
+        peer.asOf = peerAt; peer.attemptAt = peerAt
+        peer.windows = RemoteWindows(weekly: RemoteWindow(pct: 65, resetAt: reset))
+        peer.schedule = RemoteSchedule(mode: "auto", interval: 900)
+        var cache = SyncRemoteCache(); cache.labelKey = accountLabelKey(gistId: gist); cache.accounts = [peer]
+
+        for language in ["ru", "en"] {
+            arguments["lang"] = language
+            defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+            let frame = remoteAccountFrame(local: local, localIds: [test.product: id], remote: cache, hidden: [], menu: [:],
+                sync: sync, now: C5_NOW)
+            let matches = withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) { () -> Bool in
+                let cards = advCards(local.0, local.1)
+                guard cards.count == 1, let card = cards.first, let account = card.account, account.isLocal,
+                      label != nil, account.label == label, card.product == test.product,
+                      card.data.source?.machineId == peer.machineId,
+                      card.data.asOf == peerAt, card.data.weekly == 65, card.data.weeklyReset == reset
+                      else { return false }
+                // The renderer's local header gate and its inline Claude sign-in gate.
+                let badge = card.paused || limitPollFailed(card.data) ? limitDataBadge(card.data) : ""
+                let needsLogin = !test.hide && test.product == "claude"
+                let expiredBadge = language == "en" ? "sign-in expired" : "вход истёк"
+                let restore = language == "en" ? "Restore access" : "Восстановить доступ"
+                guard badge == (test.hide ? "" : expiredBadge), limitCanFix(remote: account) == needsLogin,
+                      card.noticeHeight == (needsLogin ? ADV_NOTICE : 0),
+                      quotaCardFooterText(account, now: C5_NOW) == (test.hide ? "" : restore) else { return false }
+                if test.hide {
+                    return card.data.auth == .ok && card.data.expiredReason == nil && !card.data.pollFailed
+                        && card.data.error == nil && card.data.nextPollAt == nil
+                        && card.data.failureKind == nil && card.data.httpStatus == nil
+                }
+                return card.data.auth == .expired && card.data.expiredReason == expired.expiredReason && card.data.pollFailed
+                    && card.data.error == expired.error && card.data.nextPollAt == next
+                    && card.data.failureKind == expired.failureKind && card.data.httpStatus == expired.httpStatus
+            }
+            let autoAfter = loadAutoPollStates()[test.product]
+            let autoUnchanged = storedAuto != nil && defaults.data(forKey: "autoPollState") == storedAuto
+                && autoAfter?.failed == true && autoAfter?.lastAttempt == attempt
+            let publisherUnchanged: Bool
+            if test.product == "codex" {
+                let after = C4PublisherStore(path: publisherPath).state(id)
+                publisherUnchanged = storedPublisher != nil && storedPublisher == FileManager.default.contents(atPath: publisherPath)
+                    && after.status == "expired" && after.expiredReason == expired.expiredReason
+                    && after.poll.failed && after.poll.lastAttempt == attempt
+            } else {
+                publisherUnchanged = true
+            }
+            check(wasHealthy && own.auth == .expired && own.pollFailed && own.pollAttemptAt == test.attempt
+                  && matches && autoUnchanged && publisherUnchanged,
+                  "K343-\(test.number) \(test.product)/\(language): observed expiry, Advanced badge and sign-in hint, saved poll")
+        }
+    }
 }
 
 // C5-21…23: owner decisions 2026-11-01. Production row/height/money models,
