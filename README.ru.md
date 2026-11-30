@@ -184,7 +184,7 @@ GitHub. Отмена или отказ завершает попытку; нов
 
 ## Возможности
 
-Инструкции обновления и выбора интервала относятся к macOS 3.4.2 и **Linux 0.5.2**.
+Инструкции обновления и выбора интервала относятся к macOS 3.4.3 и **Linux 0.5.2**.
 
 - **Два продукта — один взгляд.** Claude Code (рыжий) над Codex, проценты `сессия / неделя`.
 - **Живые данные.** Оба читают лимиты с тех же бэкендов, что и их CLI. Когда свежие показания недоступны, карточка отмечает сохранённые данные как устаревшие.
@@ -274,7 +274,7 @@ Gatekeeper** — приложение, скачанное через `curl`, н�
 
 ### 2. Из .dmg
 
-1. Скачайте `ClaudeCodexLimits-3.4.2.dmg` из релиза [macOS 3.4.2](../../releases/tag/v3.4.2).
+1. Скачайте `ClaudeCodexLimits-3.4.3.dmg` из релиза [macOS 3.4.3](../../releases/tag/v3.4.3).
 2. Откройте и перетащите **Claude Codex Limits** в **Applications**.
 3. Запустите. Сборка не нотаризована, поэтому на **macOS Sequoia / Tahoe** первый
    запуск блокируется. Сделайте один раз:
@@ -316,7 +316,7 @@ CCL_REQUIRE_STABLE_SIGNING=1 bash build.sh
 Текущий выпуск для Linux — **0.5.2**. Предыдущие версии проверены на Astra Linux SE 1.8 (KDE / Fly). Порт даёт значок в трее с теми же
 процентами, панель с простым и расширенным видом и синхронизацию расхода с Mac через тот же gist.
 
-1. Скачайте `claude-codex-limits_0.5.2_all.deb` из [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Выпуски Linux не помечаются Latest; Latest — macOS 3.4.2.
+1. Скачайте `claude-codex-limits_0.5.2_all.deb` из [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Выпуски Linux не помечаются Latest; Latest — macOS 3.4.3.
 2. Откройте файл двойным щелчком и нажмите «Установить» или поставьте из терминала:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -330,7 +330,7 @@ CCL_REQUIRE_STABLE_SIGNING=1 bash build.sh
 
 ## Использование
 
-Для macOS 3.4.2 и **Linux 0.5.2**. Включите нужные подписки в Настройках и войдите в соответствующий CLI.
+Для macOS 3.4.3 и **Linux 0.5.2**. Включите нужные подписки в Настройках и войдите в соответствующий CLI.
 
 - **Левый клик** по иконке в трее → открыть/закрыть панель.
 - **Клик по карточке** → открыть страницу лимитов продукта в браузере.
@@ -350,7 +350,7 @@ CCL_REQUIRE_STABLE_SIGNING=1 bash build.sh
 ## Сборка релиза
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.2.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.3.dmg
 ```
 
 ## Структура проекта

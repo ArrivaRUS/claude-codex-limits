@@ -182,7 +182,7 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.2 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.3 and **Linux 0.5.2**.
 
 - **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
@@ -294,7 +294,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.2.dmg` from the [macOS 3.4.2 release](../../releases/tag/v3.4.2).
+1. Download `ClaudeCodexLimits-3.4.3.dmg` from the [macOS 3.4.3 release](../../releases/tag/v3.4.3).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -336,7 +336,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.2.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.3.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -350,7 +350,7 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.2 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.3 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
 - **Click a card** → open that product's limits page in the browser.
@@ -370,7 +370,7 @@ Opening the panel in Auto keeps its schedule. Errors and cached responses extend
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.2.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.3.dmg
 ```
 
 ## Project layout
