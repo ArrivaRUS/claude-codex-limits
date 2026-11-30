@@ -682,14 +682,13 @@ The optional root `captions` object maps that key to `{"text": "Team", "setAt": 
   the record **not alive**, with no fallback to `updated`. It governs only poll suppression and the tie-break (§decide),
   never how a card is shown.
   Links on remote cards are product constants, never taken from the file.
-- **Coordination trust boundary:** for ordinary polling, the B2 decision may only **postpone** my polling relative
-  to my current Auto/fixed schedule. macOS separately uses fresh successful peer readings of the same account to
-  detect Auto activity: only a fresh read, `status = ok`, and `now − 900 s ≤ asOf ≤ now` with comparable values qualify.
+- **Coordination trust boundary:** the B2 decision may only **postpone** my polling relative to my current
+  Auto/fixed schedule. macOS separately uses fresh successful peer readings of the same account to detect Auto
+  activity: only a fresh read, `status = ok`, and `now − 900 s ≤ asOf ≤ now` with comparable values qualify.
   Growth of at least 1 percentage point per 15 minutes restores the 900 s interval; the first sample establishes
   a baseline and reset windows do not count as growth. It does not rewrite my last attempt/failure state or bypass
   B2 and Retry-After. This display/Auto path is not a new B2 permission to poll.
-  Coordination considers other machines' records for my `(product, label)` when my own schedule is due or macOS
-  Codex is eligible for sign-in recovery (below).
+  Coordination runs only when my own schedule is due; it considers other machines' records for my `(product, label)`.
   Below, `now` is local time, `I` my interval, `I′` the other record's `schedule.interval` if it is one of 900 · 1800 ·
   3600 · 14400, otherwise 14400. All bounds are in seconds.
   - **Liveness** (the record takes part in coordination at all): its file's `lastSeenAt` is present, parsable and within
@@ -731,13 +730,7 @@ The optional root `captions` object maps that key to `{"text": "Team", "setAt": 
     `machine.id` fails the form never tie-breaks, but every other rule still applies to it; readers do **not** drop
     such files for coordination (a Mac id may be upper-case, fixtures may be shorter than 8 chars).
   - Manual refresh: only `retry_after` and `remote_attempt` apply (≥ 960 s after another machine's `attemptAt`, never
-    before any `retryUntil`), plus my own ≥ 900 s floor. macOS keeps a 30 s manual-read cooldown.
-  - **macOS Codex sign-in recovery.** After a complete gist read, a manual refresh of an `expired` local account
-    can poll ahead of its schedule and bypass `remote_attempt`, `fresh_remote` and `tie_break`. The 30 s manual-read
-    cooldown and local and accepted remote Retry-After still apply. Failed and partial reads use ordinary polling
-    rules. If credentials are missing or an expired access token cannot be refreshed under the current policy,
-    the pass keeps the existing attempt and sign-in state, logs a skip and finishes before announcing a new attempt.
-    The published `schedule.nextAt` is the published attempt time plus its interval.
+    before any `retryUntil`), plus my own ≥ 900 s floor.
 - **Clocks.** Skew = GitHub's `Date` header − local time, sampled **once per pass**: the first GitHub response of the
   pass that carries a valid `Date` (errors included); the session opens, writes and a reopen of that pass share the
   sample. It is kept in `sync-state.json` as `clockSkew` (seconds, signed) and `clockSkewAt` (local epoch of the
@@ -782,7 +775,7 @@ is added to the journal or persisted across restarts.
 | `app_version` | `version` (application `APP_VERSION`) | at least once after a version change; saved in `publisher-journal-state.json` under the journal lock; crash-retry duplicates accepted |
 | `poll_attempt` | `product`, `kind` (`auto`·`manual`), `attemptAt` | provider request about to be made |
 | `poll_result` | `product`, `httpStatus`, `result` (`ok`·`failed`) | provider answer accepted |
-| `poll_skipped` | `product`, `reason` | product not polled on this tick; `reason` ∈ `not_due` · `fresh_remote` · `remote_attempt` · `tie_break` · `retry_after` · `no_github` · `no_login` · `no_label` · `state_unsaved` · `publish_failed` · `token_policy` · `signin_required` · `busy` |
+| `poll_skipped` | `product`, `reason` | product not polled on this tick; `reason` ∈ `not_due` · `fresh_remote` · `remote_attempt` · `tie_break` · `retry_after` · `no_github` · `no_login` · `no_label` · `state_unsaved` · `publish_failed` · `token_policy` · `busy` |
 | `pass_skipped` | `reason` = `busy` | the whole pass skipped: the `quota` lock was not obtained within 30 s |
 | `pass_failed` | `class` | unexpected exception ended the pass (class name only) |
 | `publish` | `result` (`ok`·`failed`) | machine-file PATCH outcome |

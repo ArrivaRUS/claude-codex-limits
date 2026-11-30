@@ -676,31 +676,6 @@ struct CodexCredentialIO {
             emit: { _ = appendPollLog([$0]) })
     }
 }
-private func readCodexTokens(at path: String) -> [String: Any]? {
-    guard let data = FileManager.default.contents(atPath: path), data.count <= 8 * 1024 * 1024,
-          let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-    return root["tokens"] as? [String: Any]
-}
-private enum CodexAccessPlan {
-    case useAccess, refresh(String), waitForCLI, requireSignIn
-}
-private func codexAccessPlan(_ access: String, tokens: [String: Any], io: CodexCredentialIO) -> CodexAccessPlan {
-    if let exp = jwtExp(access), exp > io.now().timeIntervalSince1970 { return .useAccess }
-    guard ["guarded", "legacy"].contains(io.policy()) else { return .waitForCLI }
-    guard let refresh = tokens["refresh_token"] as? String, !refresh.isEmpty else { return .requireSignIn }
-    return .refresh(refresh)
-}
-func codexRecoveryBlock(io supplied: CodexCredentialIO? = nil) -> C4RecoveryBlock? {
-    let io = supplied ?? .live
-    guard let tokens = readCodexTokens(at: io.authPath), let account = tokens["account_id"] as? String,
-          !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          let access = tokens["access_token"] as? String else { return .noLogin }
-    switch codexAccessPlan(access, tokens: tokens, io: io) {
-    case .useAccess, .refresh: return nil
-    case .waitForCLI: return .tokenPolicy
-    case .requireSignIn: return .signInRequired
-    }
-}
 private func persistCodexTokens(_ replacement: [String: Any], expectedAccess: String, expectedRefresh: String,
                                 io: CodexCredentialIO) -> String? {
     guard ["guarded", "legacy"].contains(io.policy()) else { return "credential policy" }
@@ -733,18 +708,18 @@ private func persistCodexTokens(_ replacement: [String: Any], expectedAccess: St
 }
 func codexAccessToken(io supplied: CodexCredentialIO? = nil) -> (credential: (token: String, account: String)?, failure: LimitData?) {
     let io = supplied ?? .live
-    guard let tokens = readCodexTokens(at: io.authPath), let acc = tokens["account_id"] as? String,
+    guard let data = FileManager.default.contents(atPath: io.authPath), data.count <= 8 * 1024 * 1024,
+          let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          let tokens = root["tokens"] as? [String: Any], let acc = tokens["account_id"] as? String,
           let at = tokens["access_token"] as? String else { return (nil, LimitData(error: "no CLI sign-in", auth: .loggedOut)) }
     let identity = acc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     func owned(_ result: LimitData) -> LimitData { var value = result; value.localAccountId = identity; return value }
-    let rt: String
-    switch codexAccessPlan(at, tokens: tokens, io: io) {
-    case .useAccess: return ((at, acc), nil)
-    case .refresh(let token): rt = token
-    case .waitForCLI:
+    if let exp = jwtExp(at), exp > io.now().timeIntervalSince1970 { return ((at, acc), nil) }
+    guard ["guarded", "legacy"].contains(io.policy()) else {
         var result = LimitData(error: "cli_refresh_pending", auth: .expired)
         result.expiredReason = "cli_refresh_pending"; result.failureKind = "auth"; return (nil, owned(result))
-    case .requireSignIn:
+    }
+    guard let rt = tokens["refresh_token"] as? String, !rt.isEmpty else {
         var result = LimitData(error: "no refresh token", auth: .expired); result.expiredReason = "signin_required"; return (nil, owned(result))
     }
     let body = try? JSONSerialization.data(withJSONObject: ["client_id": CODEX_CLIENT_ID, "grant_type": "refresh_token", "refresh_token": rt])
@@ -9347,12 +9322,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Cached foreign cards cannot hide a still-local CLI login while GitHub is off.
                 manualProducts.insert("codex")
             }
-            if (only == nil || only == "codex"), productEnabled("codex"), !manualProducts.contains("codex"),
-               let id = readLocalAccountIds(products: ["codex"])["codex"],
-               c4ProductionStore.state(id).status == "expired" {
-                // An expired local login may not have an account-bound reading in the panel yet.
-                manualProducts.insert("codex")
-            }
             if !(manualProducts.contains("codex") && (only == nil || only == "codex")) && (only == nil || views.contains(where: { $0.product == only && !$0.isLocal })) {
                 remoteManualRefresh?.request()
             }
@@ -9496,8 +9465,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.panelCtrl.view.needsDisplay = true
                 }
             }, fixedInterval: automatic ? nil : fixedInterval,
-               syncPhase: { GitHubSync.shared.ui.phase },
-               recoveryBlock: { codexRecoveryBlock() })
+               syncPhase: { GitHubSync.shared.ui.phase })
             let controller = C4TickController(state: state, myId: GitHubSync.shared.machineId, localId: localId, dependencies: dependencies)
             self.c4ActiveController = controller
             controller.tick(manual: !scheduled) { [weak self, weak controller] in

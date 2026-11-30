@@ -3,7 +3,7 @@ import CoreFoundation
 import CryptoKit
 import Darwin
 
-// B2 mirrors linux/ccl/coordination.py for ordinary polls. No clocks, preferences or I/O are hidden here.
+// B2 mirrors linux/ccl/coordination.py. No clocks, preferences or I/O are hidden here.
 private let c4Steps: [Double] = [900, 1800, 3600, 14400]
 func c4Number(_ value: Any?) -> Double? {
     guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -64,7 +64,7 @@ private func c4RemoteRetry(now: Double, saved: Any?, records: [[String: Any]], l
     return (retry, [])
 }
 func coordinationDecide(now suppliedNow: Double, mine: [String: Any], remote: [[String: Any]], myId: String,
-                        tieWait: [Any]? = nil, recoveringSignIn: Bool = false) -> [String: Any] {
+                        tieWait: [Any]? = nil) -> [String: Any] {
     let now = suppliedNow.isFinite ? suppliedNow : 0, interval = c4Interval(mine["interval"])
     let records = coordinationRecords(now: now, remote: remote, myId: myId)
     let last = c4Number(mine["last_attempt"])
@@ -80,7 +80,6 @@ func coordinationDecide(now suppliedNow: Double, mine: [String: Any], remote: [[
     let server = c4Number(mine["server_until"])
     let remoteUntil = retry.map { min($0["until"]!, $0["firstSeenAt"]! + 86400) }
     if server.map({ now < $0 }) == true || remoteUntil.map({ now < $0 }) == true { return result("retry_after", remembered) }
-    if recoveringSignIn { return result(nil, nil) }
     if records.contains(where: { c4Number($0["attemptAt"]).map { now - $0 < 960 } == true }) { return result("remote_attempt", remembered) }
     let manual = (mine["manual"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
     if !manual {
@@ -269,11 +268,6 @@ struct C4TickState: Codable {
     var attemptKind: String = "auto"
     var pendingAttempt: Bool = false
 }
-enum C4RecoveryBlock: String {
-    case noLogin = "no_login"
-    case tokenPolicy = "token_policy"
-    case signInRequired = "signin_required"
-}
 struct C4TickDependencies {
     var clock: () -> Date
     var read: (@escaping (SyncOutcome) -> Void) -> Void
@@ -289,7 +283,6 @@ struct C4TickDependencies {
     var fixedInterval: Double? = nil
     var canPollWithoutRead: () -> Bool = { true }
     var syncPhase: () -> SyncPhase = { .on }
-    var recoveryBlock: () -> C4RecoveryBlock? = { nil }
 }
 
 /// All methods and dependency callbacks use one caller-owned executor. Tests execute
@@ -302,7 +295,6 @@ final class C4TickController {
     private var phase: UUID?
     private var manualReadAt: Date?
     private var originalPoll: AutoPollState?
-    private var recoveringSignIn = false
     var remoteRetry: [String: Double]? { state.remoteRetry }
     var tieWait: [Any]? { if let m = state.tieMachine, let t = state.tieNextAt { return [m, t] }; return nil }
     var publishFailures: Int { state.publishFailures }
@@ -341,9 +333,7 @@ final class C4TickController {
             guard io.save(state) else { skip("state_unsaved"); finish(id, completion); return }
         }
         originalPoll = state.poll
-        let coordinating = io.syncPhase() == .on
-        recoveringSignIn = state.status == "expired" && manual && coordinating
-        if !coordinating {
+        if io.syncPhase() != .on {
             localPoll(id, manual: manual, coordinated: false, completion: completion); return
         }
         if manual, let readAt = manualReadAt, io.clock().timeIntervalSince(readAt) < 30 {
@@ -351,13 +341,11 @@ final class C4TickController {
         }
         if manual { manualReadAt = io.clock() }
         let interval = manual && !state.poll.failed ? 900 : state.poll.interval
-        let due = (state.poll.lastAttempt == 0 || now - state.poll.lastAttempt >= interval)
-            && now >= (state.poll.serverRetryAt ?? 0)
+        let due = (state.poll.lastAttempt == 0 || now - state.poll.lastAttempt >= interval) && now >= (state.poll.serverRetryAt ?? 0)
         let previousFailures = state.publishFailures
         let interruptedDay = (previousFailures >= 1 || state.pendingAttempt) && state.poll.lastAttempt > 0
             && now - state.poll.lastAttempt >= max(state.poll.interval, 86400)
-        if !recoveringSignIn && due && io.canPollWithoutRead()
-            && (previousFailures >= 3 || (previousFailures + 1 >= 3 && state.pendingAttempt) || interruptedDay) {
+        if due && io.canPollWithoutRead() && (previousFailures >= 3 || (previousFailures + 1 >= 3 && state.pendingAttempt) || interruptedDay) {
             let decision = decide(now: now, manual: manual, remote: [])
             if decision["action"] as? String == "poll" {
                 state.poll.begin(now); state.pendingAttempt = true; state.attemptKind = manual ? "manual" : "auto"
@@ -375,35 +363,24 @@ final class C4TickController {
                 self.localPoll(id, manual: manual, coordinated: false, completion: completion); return
             }
             let cache: SyncRemoteCache
-            let allowRecovery: Bool
             switch outcome {
-            case .success(let value):
-                cache = value
-                allowRecovery = self.recoveringSignIn
-            case .partial(let value):
-                // An unread peer file may contain a retry deadline.
-                cache = value
-                allowRecovery = false
+            case .success(let value), .partial(let value): cache = value
             case .failed:
                 // GET failure has no announcement and consumes no PATCH failure budget.
                 self.localPoll(id, manual: manual, coordinated: true, eligible: due, completion: completion); return
             }
             let now = self.io.clock().timeIntervalSince1970
             let remote = c4CoordinationRemote(cache, localId: self.localId)
-            let eligible = due || allowRecovery
-            let decision: [String: Any] = eligible ? self.decide(now: now, manual: manual, remote: remote,
-                recoveringSignIn: allowRecovery) : ["action": "skip", "reason": "not_due"]
-            let willPoll = decision["action"] as? String == "poll"
-            if willPoll && self.stopForBlockedRecovery(id, completion: completion) { return }
-            let next = self.nextAt(now: now, manual: manual, remote: remote, recoveringSignIn: allowRecovery)
+            let decision: [String: Any] = due ? self.decide(now: now, manual: manual, remote: remote) : ["action": "skip", "reason": "not_due"]
+            let next = self.nextAt(now: now, manual: manual, remote: remote)
             self.io.onDecision(decision, Date(timeIntervalSince1970: next))
             guard self.io.syncPhase() == .on else {
                 self.localPoll(id, manual: manual, coordinated: false, completion: completion); return
             }
-            if !willPoll {
+            if !due || decision["action"] as? String != "poll" {
                 self.state.publishFailures = previousFailures
                 guard self.io.save(self.state) else { self.skip("state_unsaved"); self.finish(id, completion); return }
-                self.skip(decision["reason"] as? String ?? "not_due")
+                self.skip(!due ? "not_due" : decision["reason"] as? String ?? "not_due")
                 self.finish(id, completion); return
             }
             guard (cache.labelKey ?? cache.gistId.flatMap { accountLabelKey(gistId: $0) }) != nil else {
@@ -453,51 +430,40 @@ final class C4TickController {
             }
         }
     }
-    private func stopForBlockedRecovery(_ id: UUID, completion: () -> Void) -> Bool {
-        guard recoveringSignIn, let block = io.recoveryBlock() else { return false }
-        io.onDecision(["action": "skip", "reason": block.rawValue], nil)
-        skip(io.save(state) ? block.rawValue : "state_unsaved")
-        finish(id, completion)
-        return true
-    }
-    private func decide(now: Double, manual: Bool, remote: [[String: Any]], recoveringSignIn: Bool = false) -> [String: Any] {
+    private func decide(now: Double, manual: Bool, remote: [[String: Any]]) -> [String: Any] {
         var mine: [String: Any] = ["interval": state.poll.interval, "last_attempt": state.poll.lastAttempt, "manual": manual]
         mine["server_until"] = state.poll.serverRetryAt; mine["remote_retry"] = state.remoteRetry
-        let value = coordinationDecide(now: now, mine: mine, remote: remote, myId: myId, tieWait: tieWait,
-                                       recoveringSignIn: recoveringSignIn)
+        let value = coordinationDecide(now: now, mine: mine, remote: remote, myId: myId, tieWait: tieWait)
         state.remoteRetry = value["remote_retry"] as? [String: Double]
         let pair = value["tie_wait"] as? [Any]
         state.tieMachine = pair?.first as? String; state.tieNextAt = pair.flatMap { $0.count == 2 ? c4Number($0[1]) : nil }
         for name in value["events"] as? [String] ?? [] { event(name, ["product": "codex"]) }
         return value
     }
-    private func nextAt(now: Double, manual: Bool, remote: [[String: Any]], recoveringSignIn: Bool) -> Double {
+    private func nextAt(now: Double, manual: Bool, remote: [[String: Any]]) -> Double {
         let interval = manual && !state.poll.failed ? 900 : state.poll.interval
-        var next = recoveringSignIn || state.poll.lastAttempt == 0 ? now : state.poll.lastAttempt + interval
+        var next = state.poll.lastAttempt == 0 ? now : state.poll.lastAttempt + interval
         next = max(next, state.poll.serverRetryAt ?? 0)
         if let r = state.remoteRetry, let until = r["until"], let first = r["firstSeenAt"] { next = max(next, min(until, first + 86400)) }
-        if !recoveringSignIn {
-            for r in coordinationRecords(now: now, remote: remote, myId: myId) {
-                if let attempt = c4Number(r["attemptAt"]) { next = max(next, attempt + 960) }
-            }
+        for r in coordinationRecords(now: now, remote: remote, myId: myId) {
+            if let attempt = c4Number(r["attemptAt"]) { next = max(next, attempt + 960) }
         }
         return next
     }
     private func failedPublication(_ id: UUID, manual: Bool, due: Bool, previousFailures: Int, reopened: Bool,
                                    announced: Bool, completion: @escaping () -> Void) {
+        guard due else { skip(io.canPollWithoutRead() ? "publish_failed" : "no_label"); finish(id, completion); return }
         let now = io.clock().timeIntervalSince1970
         let decision = decide(now: now, manual: manual, remote: [])
         guard io.save(state) else { skip("state_unsaved"); finish(id, completion); return }
         guard io.canPollWithoutRead() else { skip("no_label"); finish(id, completion); return }
         let dayDue = state.poll.lastAttempt > 0 && now - state.poll.lastAttempt >= max(state.poll.interval, 86400)
-        let fallback = io.canPollWithoutRead() && (state.publishFailures >= 3 || dayDue) && decision["action"] as? String == "poll"
+        let fallback = due && io.canPollWithoutRead() && (state.publishFailures >= 3 || dayDue) && decision["action"] as? String == "poll"
         if fallback {
-            if stopForBlockedRecovery(id, completion: completion) { return }
             state.poll.begin(now); state.attemptKind = manual ? "manual" : "auto"; state.pendingAttempt = true
             guard io.save(state) else { skip("state_unsaved"); finish(id, completion); return }
             poll(id, manual: manual, publishResult: false, completion: completion)
         } else if announced && !reopened && io.retryableWriteFailure() {
-            // A reopened read must earn the recovery exception again.
             readAndDecide(id, manual: manual, due: due, previousFailures: previousFailures, reopened: true, completion: completion)
         } else { skip("publish_failed"); finish(id, completion) }
     }
@@ -534,7 +500,6 @@ final class C4TickController {
                 : !eligible || now < ownNext ? "not_due" : decision["reason"] as? String ?? "not_due"
             skip(reason); finish(id, completion); return
         }
-        if stopForBlockedRecovery(id, completion: completion) { return }
         state.pendingAttempt = true; state.attemptKind = manual ? "manual" : "auto"
         poll(id, manual: manual, publishResult: false, completion: completion)
     }

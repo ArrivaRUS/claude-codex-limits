@@ -148,7 +148,6 @@ private final class C4Harness {
     var rawReplies: [String: SyncHTTPResult] = [:]
     var includePeerFile = true
     var providerResult: LimitData? = nil
-    var recoveryBlock: () -> C4RecoveryBlock? = { nil }
     var syncPhase: SyncPhase = .on
     var readOutcomes: [SyncOutcome] = []
     var events: [[String: Any]] = []
@@ -219,7 +218,7 @@ private final class C4Harness {
         defaults: defaults, remotePath: root + "/sync-remote.json", machineId: C4_MACHINE, revokeRecheckDelay: 0,
         clock: { [unowned self] in self.now }, publisherSnapshot: { [unowned self] in
             C4PublisherSnapshot(days: self.days, accountByDay: ["codex": ["2026-10-12": self.localId]],
-                localId: self.localId, codex: self.codex, poll: self.saved.poll, attemptKind: self.saved.attemptKind)
+                localId: self.localId, codex: self.codex, poll: self.saved.poll, attemptKind: "auto")
         }, pollLogPath: root + "/poll-log.jsonl")
     lazy var controller = C4TickController(state: saved, myId: C4_MACHINE, localId: localId,
         dependencies: C4TickDependencies(clock: { [unowned self] in self.now }, read: { [unowned self] completion in
@@ -246,8 +245,7 @@ private final class C4Harness {
         currentLocalId: { [unowned self] in self.localId },
         onDecision: { [unowned self] decision, nextAt in self.decisions.append((decision, nextAt)) },
         canPollWithoutRead: { [unowned self] in self.canPollWithoutRead },
-        syncPhase: { [unowned self] in self.syncPhase },
-        recoveryBlock: { [unowned self] in self.recoveryBlock() }))
+        syncPhase: { [unowned self] in self.syncPhase }))
     var days: [String: Any] {
         ["codex": ["2026-10-12": ["gpt-6-astra": ["input": usageInput, "output": 2, "cacheRead": 3, "cacheWrite5m": 0, "cacheWrite1h": 0, "turns": 1]]]]
     }
@@ -258,9 +256,7 @@ private final class C4Harness {
         c4Auth(root + "/auth.json", access: c4JWT(expiry: C4_NOW.timeIntervalSince1970 + 3600))
         c4Write(["codex": ["accountId": C4_ID, "session": 10]], root + "/cache.json")
     }
-    func tick(manual: Bool = false) {
-        controller.tick(manual: manual) { [unowned self] in self.completionCalls += 1 }
-    }
+    func tick(manual: Bool = false) { controller.tick(manual: manual) { [unowned self] in self.completionCalls += 1 } }
     func skipped(_ reason: String) -> Bool { events.contains { $0["ev"] as? String == "poll_skipped" && $0["reason"] as? String == reason } }
     var authStamp: C4FileStamp { C4FileStamp(root + "/auth.json") }
     var cacheStamp: C4FileStamp { C4FileStamp(root + "/cache.json") }
@@ -684,11 +680,6 @@ func runRemoteLimitsC4SelfTests(defaults: MemorySelfTestDefaults, root: String) 
     c4NoLabelFallback(testRoot, expect); c4CoordinationSchedule(expect); c4ManualPhaseExpiry(expect)
     c4C412(testRoot, expect); c4C413(testRoot, expect); c4C414(testRoot, expect)
     c4C415(testRoot, defaults, expect); c4C416(testRoot, expect)
-    k343ManualRecovery(testRoot, expect); k343OrdinaryWindow(testRoot, expect); k343ManualCooldown(testRoot, expect)
-    k343InjectedRecoveryBlock(testRoot, expect); k343CredentialRecoveryBlock(testRoot, expect)
-    k343ManualBeforeDue(testRoot, expect); k343PartialRead(testRoot, expect); k343CoordinationBypass(expect)
-    k343RecoveryRetry(testRoot, expect); k343FailedRead(testRoot, expect); k343ReopenedRead(testRoot, expect)
-    k343IdentityFence(testRoot, expect); k343RepeatedBlockedRecovery(testRoot, expect)
     print(failures == 0 ? "OK C4 remote-limits: all \(checks) checks passed" : "FAIL C4 remote-limits: \(failures) of \(checks) checks failed")
     return failures
 }
@@ -1177,332 +1168,4 @@ private func c4C416(_ root: String, _ expect: C4Expect) {
            "C4-16 failed GET before own floor uses Linux not_due reason")
     expect(notDue.controller.state.tieMachine == C4_VPS && notDue.controller.state.tieNextAt == C4_NOW.timeIntervalSince1970 + 1,
            "C4-16 non-due failed GET cannot clear or consume remembered tie")
-}
-
-private func k343ExpiredHarness(_ path: String, attemptAge: TimeInterval = 14400) -> C4Harness {
-    let h = C4Harness(path)
-    h.saved.poll.lastAttempt = h.now.timeIntervalSince1970 - attemptAge
-    h.saved.poll.interval = 14400
-    h.saved.poll.failed = true
-    h.saved.status = "expired"
-    h.saved.expiredReason = "cli_refresh_pending"
-    h.codex = c4Fresh(h.now.addingTimeInterval(-attemptAge - 3600))
-    h.codex.auth = .expired
-    h.codex.error = "cli_refresh_pending"
-    h.codex.expiredReason = h.saved.expiredReason
-    h.remote = c4Remote(attemptAge: 300, asOfAge: 300, now: h.now)
-    return h
-}
-
-private func k343ManualRecovery(_ root: String, _ expect: C4Expect) {
-    let h = k343ExpiredHarness(root + "/k343-manual")
-    let expiredRetry = h.now.addingTimeInterval(-1)
-    h.saved.poll.serverRetryAt = expiredRetry.timeIntervalSince1970
-    h.remote = c4Remote(attemptAge: 300, asOfAge: 300, retry: expiredRetry, now: h.now)
-    var credentialRequests = 0
-    let credentialIO = c4CredentialIO(authPath: h.root + "/auth.json", now: { [unowned h] in h.now },
-        policy: { "never" }, http: { _, _, _, _, _, _ in credentialRequests += 1; return c4Reply(599) })
-    h.recoveryBlock = { codexRecoveryBlock(io: credentialIO) }
-    let before = h.saved.poll, auth = h.authStamp
-    h.tick(manual: true)
-    let io = h.ledger.names.filter { ["GET", "PATCH", "fetchCodex"].contains($0) }
-    let announcement = (h.patches.first?["accounts"] as? [[String: Any]])?.first
-    expect(io == ["GET", "PATCH", "fetchCodex", "PATCH"] && h.providerCalls == 1 && h.applied == 1
-           && h.completionCalls == 1 && h.saved.attemptKind == "manual" && credentialRequests == 0
-           && h.authStamp == auth && announcement?["status"] as? String == "expired"
-           && announcement?["expiredReason"] as? String == "cli_refresh_pending",
-           "K343-01 29.11: one manual fetch after reading the VPS")
-    expect(h.saved.status == "ok" && h.saved.expiredReason == nil && h.saved.attemptKind == "manual"
-           && h.saved.poll.lastAttempt == h.now.timeIntervalSince1970 && !h.saved.pendingAttempt,
-           "K343-02 29.11: recovery saves ok with the manual attempt")
-
-    var records: [[String: Any]] = []
-    if let outcome = h.readOutcomes.first, case .success(let cache) = outcome {
-        records = c4CoordinationRemote(cache, localId: C4_ID)
-    }
-    var mine: [String: Any] = ["interval": before.interval, "last_attempt": before.lastAttempt, "manual": true]
-    mine["server_until"] = before.serverRetryAt
-    let oldDecision = coordinationDecide(now: h.now.timeIntervalSince1970, mine: mine, remote: records, myId: C4_MACHINE)
-    let peer = records.first
-    let peerAt = h.now.timeIntervalSince1970 - 300
-    expect(records.count == 1 && peer?["status"] as? String == "ok"
-           && peer?["attemptAt"] as? Double == peerAt && peer?["asOf"] as? Double == peerAt
-           && oldDecision["reason"] as? String == "remote_attempt"
-           && oldDecision["action"] as? String == "skip", "K343-03 29.11: 3.4.2 decision on the same read skips")
-
-    let result = (h.patches.last?["accounts"] as? [[String: Any]])?.first
-    let schedule = result?["schedule"] as? [String: Any]
-    let interval = h.saved.poll.interval
-    let ownNext = Date(timeIntervalSince1970: h.saved.poll.lastAttempt + interval)
-    expect(result?["status"] as? String == "ok"
-           && result?["attemptAt"] as? String == c4ISO(h.now) && result?["attemptKind"] as? String == "manual"
-           && schedule?["interval"] as? Int == Int(interval) && schedule?["nextAt"] as? String == c4ISO(ownNext),
-           "K343-04 gist keeps nextAt = own attemptAt + interval")
-}
-
-private func k343OrdinaryWindow(_ root: String, _ expect: C4Expect) {
-    for status in ["ok", "error"] {
-        for age in [959.0, 960.0] {
-            let h = C4Harness(root + "/k343-window-\(status)-\(age)")
-            h.saved.status = status
-            if status == "error" {
-                h.saved.poll.failed = true
-                h.codex.error = "synthetic network failure"
-                h.codex.failureKind = "network"
-            }
-            h.remote = c4Remote(attemptAge: age, asOfAge: age)
-            h.tick(manual: true)
-            let blocked = age < 960
-            expect(h.ledger.count("GET") == 1 && h.providerCalls == (blocked ? 0 : 1)
-                   && h.skipped("remote_attempt") == blocked,
-                   "K343-05 \(status) VPS age \(Int(age))s: ordinary manual window")
-        }
-    }
-}
-
-private func k343ManualCooldown(_ root: String, _ expect: C4Expect) {
-    let h = k343ExpiredHarness(root + "/k343-cooldown", attemptAge: 300)
-    h.providerResult = h.codex
-    h.tick(manual: true)
-    h.now = C4_NOW.addingTimeInterval(29)
-    h.tick(manual: true)
-    expect(h.ledger.count("GET") == 1 && h.providerCalls == 1 && h.completionCalls == 2
-           && h.skipped("not_due"), "K343-06 expired: no second read or fetch at 29s")
-    h.now = C4_NOW.addingTimeInterval(30)
-    h.tick(manual: true)
-    expect(h.ledger.count("GET") == 2 && h.providerCalls == 2 && h.completionCalls == 3,
-           "K343-07 expired: a new manual read is allowed at 30s")
-}
-
-private func k343BlockedAttempt(_ h: C4Harness, before: C4TickState, reason: String) -> Bool {
-    let saved = FileManager.default.contents(atPath: h.root + "/tick-state.json")
-        .flatMap { try? JSONDecoder().decode(C4TickState.self, from: $0) }
-    let skips = h.journalEvents.filter { $0["ev"] as? String == "poll_skipped" }
-    return h.ledger.count("GET") == 1 && h.providerCalls == 0 && h.applied == 0 && h.patches.isEmpty
-        && !h.events.contains { $0["ev"] as? String == "poll_attempt" }
-        && skips.count == 1 && skips.first?["reason"] as? String == reason
-        && saved?.poll.lastAttempt == before.poll.lastAttempt && saved?.attemptKind == before.attemptKind
-        && saved?.pendingAttempt == before.pendingAttempt && saved?.expiredReason == before.expiredReason
-        && saved?.status == "expired" && h.completionCalls == 1
-}
-
-private func k343InjectedRecoveryBlock(_ root: String, _ expect: C4Expect) {
-    let cases: [(C4RecoveryBlock, String)] = [
-        (.tokenPolicy, "token_policy"), (.noLogin, "no_login"), (.signInRequired, "signin_required")
-    ]
-    for (block, reason) in cases {
-        let h = k343ExpiredHarness(root + "/k343-block-" + reason, attemptAge: 300)
-        h.saved.attemptKind = "initial"
-        h.saved.pendingAttempt = true
-        let before = h.saved
-        h.recoveryBlock = { block }
-        h.tick(manual: true)
-        h.timers.forEach { $0() }
-        expect(k343BlockedAttempt(h, before: before, reason: reason),
-               "K343-08 \(reason): injected recovery block preserves the attempt and completes once")
-    }
-}
-
-private func k343CredentialRecoveryBlock(_ root: String, _ expect: C4Expect) {
-    let cases: [(name: String, expiry: TimeInterval?, policy: String, refresh: String, reason: String?)] = [
-        ("expired-never", -1, "never", "synthetic-refresh", "token_policy"),
-        ("missing-auth", nil, "never", "synthetic-refresh", "no_login"),
-        ("missing-refresh", -1, "guarded", "", "signin_required"),
-        ("valid-never", 3600, "never", "synthetic-refresh", nil),
-        ("refreshable", -1, "guarded", "synthetic-refresh", nil)
-    ]
-    for test in cases {
-        let h = k343ExpiredHarness(root + "/k343-probe-" + test.name, attemptAge: 300)
-        let path = h.root + "/probe/auth.json"
-        if let expiry = test.expiry {
-            c4Auth(path, access: c4JWT(expiry: h.now.timeIntervalSince1970 + expiry), refresh: test.refresh)
-        }
-        let before = h.saved, auth = C4FileStamp(path)
-        var probes = 0, requests = 0
-        let io = c4CredentialIO(authPath: path, now: { [unowned h] in h.now }, policy: { test.policy },
-            http: { _, _, _, _, _, _ in requests += 1; return c4Reply(599) })
-        h.recoveryBlock = { probes += 1; return codexRecoveryBlock(io: io) }
-        h.tick(manual: true)
-        let allowed: Bool
-        if let reason = test.reason {
-            allowed = k343BlockedAttempt(h, before: before, reason: reason)
-        } else {
-            allowed = h.providerCalls == 1 && h.saved.attemptKind == "manual"
-                && h.saved.status == "ok" && h.completionCalls == 1
-        }
-        expect(allowed && probes == 1 && requests == 0 && C4FileStamp(path) == auth,
-               "K343-09 \(test.name): real credential check decides recovery without requests or writes")
-    }
-}
-
-private func k343ManualBeforeDue(_ root: String, _ expect: C4Expect) {
-    let h = k343ExpiredHarness(root + "/k343-manual-before-due", attemptAge: 300)
-    h.tick(manual: true)
-    expect(h.providerCalls == 1 && h.saved.attemptKind == "manual" && h.decisions.last?.1 == h.now,
-           "K343-10 full read: manual recovery ignores both local and VPS schedule floors")
-}
-
-private func k343PartialRead(_ root: String, _ expect: C4Expect) {
-    for (age, reason) in [(300.0, "not_due"), (14400.0, "remote_attempt")] {
-        let h = k343ExpiredHarness(root + "/k343-partial-" + reason, attemptAge: age)
-        h.extraFiles = ["machine-z-refused.json": ["truncated": true, "raw_url": "https://foreign.fixture.invalid/fixture.json"]]
-        let before = h.saved
-        h.tick(manual: true)
-        var readPeer = false
-        if let outcome = h.readOutcomes.first, case .partial(let cache) = outcome {
-            readPeer = c4CoordinationRemote(cache, localId: C4_ID).contains { $0["machineId"] as? String == C4_VPS }
-        }
-        expect(readPeer && k343BlockedAttempt(h, before: before, reason: reason),
-               "K343-11 partial read: ordinary decision is \(reason)")
-    }
-}
-
-private func k343CoordinationBypass(_ expect: C4Expect) {
-    let now = C4_NOW.timeIntervalSince1970
-    let mine: [String: Any] = ["interval": 14400, "last_attempt": now - 14400, "manual": false]
-    let records: [(String, [String: Any])] = [
-        ("fresh_remote", ["machineId": C4_VPS, "lastSeenAt": now,
-                          "status": "ok", "attemptAt": now - 960, "asOf": now - 960]),
-        ("tie_break", ["machineId": "a-k343-vps", "lastSeenAt": now,
-                       "status": "error", "attemptAt": now - 10000, "nextAt": now])
-    ]
-    for (reason, peer) in records {
-        let ordinary = coordinationDecide(now: now, mine: mine, remote: [peer], myId: C4_MACHINE)
-        let recovery = coordinationDecide(now: now, mine: mine, remote: [peer], myId: C4_MACHINE,
-                                          recoveringSignIn: true)
-        expect(ordinary["reason"] as? String == reason && recovery["action"] as? String == "poll"
-               && recovery["tie_wait"] is NSNull, "K343-12 recovery bypasses \(reason)")
-    }
-}
-
-private func k343RecoveryRetry(_ root: String, _ expect: C4Expect) {
-    for source in ["server", "vps"] {
-        let h = k343ExpiredHarness(root + "/k343-retry-" + source, attemptAge: source == "server" ? 300 : 14400)
-        let deadline = h.now.addingTimeInterval(120)
-        if source == "server" {
-            h.saved.poll.serverRetryAt = deadline.timeIntervalSince1970
-        } else {
-            h.remote = c4Remote(attemptAge: 300, asOfAge: 300, retry: deadline, status: "rate_limited")
-            // At the ordinary due time even an exhausted PATCH budget must not skip the GET.
-            h.saved.publishFailures = 3
-        }
-        let before = h.saved, auth = h.authStamp
-        var probes = 0
-        h.recoveryBlock = { probes += 1; return nil }
-        h.tick(manual: true)
-        expect(k343BlockedAttempt(h, before: before, reason: "retry_after")
-               && probes == 0 && h.authStamp == auth && h.decisions.last?.1 == deadline,
-               "K343-13 \(source) Retry-After blocks manual recovery before the credential check")
-        h.now = deadline
-        h.tick(manual: true)
-        expect(h.providerCalls == 1 && h.applied == 1 && h.saved.status == "ok" && h.saved.attemptKind == "manual"
-               && h.completionCalls == 2 && probes == 1,
-               "K343-14 \(source) Retry-After ends at its deadline and allows manual recovery")
-    }
-}
-
-private func k343FailedRead(_ root: String, _ expect: C4Expect) {
-    let h = k343ExpiredHarness(root + "/k343-get-outage", attemptAge: 300)
-    h.failRead = true
-    h.saved.publishFailures = 3
-    let before = h.saved
-    h.tick(manual: true)
-    expect(h.readOutcomes.first?.readable == false && h.saved.publishFailures == 3
-           && k343BlockedAttempt(h, before: before, reason: "not_due"),
-           "K343-15 failed GET before the local deadline: no fetch even with an exhausted PATCH budget")
-
-    for source in ["server", "remembered-vps"] {
-        let due = k343ExpiredHarness(root + "/k343-get-outage-" + source)
-        due.failRead = true
-        due.saved.publishFailures = 3
-        let now = due.now.timeIntervalSince1970, deadline = due.now.addingTimeInterval(120)
-        if source == "server" {
-            due.saved.poll.serverRetryAt = deadline.timeIntervalSince1970
-        } else {
-            due.saved.remoteRetry = ["until": deadline.timeIntervalSince1970, "firstSeenAt": now - 60]
-        }
-        let beforeRetry = due.saved
-        due.tick(manual: true)
-        let blocked = due.readOutcomes.first?.readable == false
-            && k343BlockedAttempt(due, before: beforeRetry, reason: "retry_after")
-        due.now = deadline
-        due.tick(manual: true)
-        expect(blocked && due.providerCalls == 1 && due.patches.isEmpty && due.ledger.count("GET") == 2
-               && due.saved.status == "ok" && due.saved.attemptKind == "manual" && due.completionCalls == 2,
-               "K343-16 failed GET at local due time: \(source) Retry-After gates the local fetch")
-    }
-}
-
-private func k343ReopenedRead(_ root: String, _ expect: C4Expect) {
-    for outcome in ["partial", "failed", "success"] {
-        let h = k343ExpiredHarness(root + "/k343-reopen-" + outcome, attemptAge: 300)
-        h.patchStatuses = [409]
-        h.retryable = true
-        h.mutateAtPatch = { [unowned h] in
-            guard h.patches.count == 1 else { return }
-            if outcome == "partial" {
-                h.extraFiles = ["machine-z-refused.json": ["truncated": true, "raw_url": "https://foreign.fixture.invalid/fixture.json"]]
-            }
-            if outcome == "failed" { h.failRead = true }
-        }
-        let before = h.saved
-        h.tick(manual: true)
-        let expectedReads: Bool
-        switch (h.readOutcomes.first, outcome, h.readOutcomes.last) {
-        case (.some(.success(_)), "partial", .some(.partial(_))),
-             (.some(.success(_)), "failed", .some(.failed)),
-             (.some(.success(_)), "success", .some(.success(_))):
-            expectedReads = true
-        default:
-            expectedReads = false
-        }
-        let io = h.ledger.names.filter { ["GET", "PATCH", "fetchCodex"].contains($0) }
-        let recovered: Bool
-        if outcome == "success" {
-            recovered = io == ["GET", "PATCH", "GET", "PATCH", "fetchCodex", "PATCH"]
-                && h.providerCalls == 1 && h.saved.status == "ok" && h.saved.attemptKind == "manual"
-        } else {
-            recovered = io == ["GET", "PATCH", "GET"] && h.providerCalls == 0 && h.skipped("not_due")
-                && h.saved.poll.lastAttempt == before.poll.lastAttempt && !h.saved.pendingAttempt
-                && h.saved.status == before.status && h.saved.expiredReason == before.expiredReason
-        }
-        expect(h.readOutcomes.count == 2 && expectedReads && recovered && h.completionCalls == 1,
-               "K343-17 PATCH conflict then \(outcome) reread: only a full reread can grant recovery")
-    }
-}
-
-private func k343IdentityFence(_ root: String, _ expect: C4Expect) {
-    let h = k343ExpiredHarness(root + "/k343-identity", attemptAge: 300)
-    let path = h.root + "/auth.json", oldAttempt = h.saved.poll.lastAttempt
-    let newAccess = c4JWT(expiry: h.now.timeIntervalSince1970 + 7200)
-    h.mutateAtPatch = { [unowned h] in
-        c4Auth(path, access: newAccess, id: C4_OTHER_ID)
-        h.localId = readLocalAccountIds(products: ["codex"], paths: ["codex": path])["codex"] ?? ""
-    }
-    h.tick(manual: true)
-    expect(h.localId == C4_OTHER_ID && h.ledger.count("PATCH") == 1 && h.providerCalls == 0 && h.applied == 0
-           && h.events.contains { $0["ev"] as? String == "identity_changed" }
-           && h.saved.status == "expired" && h.saved.poll.lastAttempt == oldAttempt && !h.saved.pendingAttempt,
-           "K343-18 identity changes during an admitted recovery: other account is fenced and old attempt is restored")
-}
-
-private func k343RepeatedBlockedRecovery(_ root: String, _ expect: C4Expect) {
-    let h = k343ExpiredHarness(root + "/k343-hour-of-clicks", attemptAge: 300)
-    let oldAttempt = h.saved.poll.lastAttempt
-    let publishedAttempt = c4ISO(Date(timeIntervalSince1970: oldAttempt))
-    _ = h.sync.syncSynchronously()
-    h.recoveryBlock = { .tokenPolicy }
-    let clicks = stride(from: 0, through: 3600, by: 30)
-    for elapsed in clicks {
-        h.now = C4_NOW.addingTimeInterval(Double(elapsed))
-        h.tick(manual: true)
-    }
-    let attempts = h.patches.compactMap { patch in
-        (patch["accounts"] as? [[String: Any]])?.first?["attemptAt"] as? String
-    }
-    let skips = h.events.filter { $0["ev"] as? String == "poll_skipped" && $0["reason"] as? String == "token_policy" }
-    expect(attempts == [publishedAttempt] && h.ledger.count("PATCH") == 1 && h.ledger.count("GET") == 122
-           && h.saved.poll.lastAttempt == oldAttempt && h.providerCalls == 0 && h.completionCalls == 121
-           && skips.count == 121 && !h.events.contains { $0["ev"] as? String == "poll_attempt" },
-           "K343-27 token_policy every 30s for one hour: the only PATCH is the baseline attempt")
 }
