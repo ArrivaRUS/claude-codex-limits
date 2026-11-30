@@ -11,7 +11,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `42f3f66c2db8cf0ff68ce896397f5eed9ef64fc60fb17b959839d492374e684a`
 
 <!--EN-->
 **Fresh limits from another machine stay on the card even if sign-in on this Mac has expired.** When another machine in the set, such as a VPS, successfully reads the same account, the card no longer shows “Sign-in expired” because of an older Codex or Claude Code sign-in error on the Mac. It shows the percentages and the time of the data from the other machine. If there is no newer successful data, the sign-in error is newer than that data, or the error time is unknown, the prompt to sign in again remains.
@@ -24,4 +24,4 @@ DMG SHA-256: `<SHA>`
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `42f3f66c2db8cf0ff68ce896397f5eed9ef64fc60fb17b959839d492374e684a`
