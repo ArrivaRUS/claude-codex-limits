@@ -159,6 +159,9 @@ class TestAutoUI(unittest.TestCase):
 
     def test_actual_auto_highlights_enabled_intervals_not_saved_fixed_or_retry(self):
         m = self.model()
+        m.claude.poll_failed = True
+        m.claude.next_poll_at = NOW + 410
+        m.claude.local_retry_at = m.claude.next_poll_at
         scenarios = (
             ((True, True), {"claude": 900, "codex": 900}, {900}),
             ((True, True), {"claude": 900, "codex": 14400}, {900, 14400}),
@@ -179,8 +182,8 @@ class TestAutoUI(unittest.TestCase):
                         self.st.update(autoPoll=True, monitor_claude=enabled[0], monitor_codex=enabled[1])
                         m.auto_intervals = intervals
                         m.interval = 3600
-                        m.claude.next_poll_at = 100410  # Retry deadline is not the interval.
-                        _, hits, texts, fills = self.render(m, advanced)
+                        with patch.object(app.time, "time", return_value=NOW):
+                            _, hits, texts, fills = self.render(m, advanced)
                         self.assert_schedule(hits, texts, fills, expected)
                         # Auto capsule gradient must coexist with actual segment fills.
                         self.assertFalse(any(r.x() == 181 and r.width() == 30 and r.height() == 20 for r in fills))

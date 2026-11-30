@@ -567,7 +567,7 @@ class TestA113ReaderValidation(Base):
 
 # ---- A1-14 reader limits (T18, T30; synth v2 §A C7) -------------------------------------------------------
 def padded_machine(mid, size):
-    head = json.loads(rl._sync_env.machine_json(mid, updated="2026-10-12T10:00:00Z"))
+    head = json.loads(rl._sync_env.machine_json(mid))
     head["pad"] = ""
     base = len(json.dumps(head, separators=(",", ":")).encode())
     head["pad"] = "x" * (size - base)
@@ -615,7 +615,10 @@ class TestA114ReaderLimits(Base):
             others["machine-%s.json" % mid] = {"truncated": True, "raw_url": self.RAW % mid, "content": ""}
             raws.append((self.RAW % mid, padded_machine(mid, size).encode()))
         res = self.cycle_with(others, raws)
-        self.assertLessEqual(len(self.machine_ids(res)) * size, 64 * MiB)
+        merged = len(self.machine_ids(res))
+        self.assertLessEqual(size, sync.MAX_MACHINE_BODY)
+        self.assertEqual(merged, min(len(raws), sync.MAX_TOTAL_BODY // size))
+        self.assertLessEqual(merged * size, 64 * MiB)
 
     def test_gist_body_over_16_mib(self):
         """A GET /gists/{id} body over 16 MiB is never read whole: the real outer transport (sync._transport →

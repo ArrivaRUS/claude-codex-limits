@@ -60,7 +60,7 @@ class TestHostileMerge(unittest.TestCase):
             "machine-month99.json": file_("month99", updated="2026-99-01T00:00:00Z"),
             "machine-feb30.json": file_("feb30", updated="2026-02-30T00:00:00Z"),
             "machine-nullupd.json": file_("nullupd", updated=None),
-            "machine-numupd.json": file_("numupd", updated=12345),
+            "machine-numupd.json": file_("numupd", updated=int(time.time())),
             "machine-aa.json": file_("bb"),                          # id ≠ file name
             "machine-.json": file_(""),                              # empty id
             "machine-intid.json": json.dumps({"schema": 1, "machine": {"id": 5}, "days": {}}),
@@ -81,6 +81,10 @@ class TestHostileMerge(unittest.TestCase):
         ids = sorted(m["id"] for m in r["machines"])
         self.assertEqual(ids, ["badday", "baddays", "badmodel", "bool", "float", "good", "huge", "neg",
                                "noupd", "over"])
+        # A parser that rolls February 30 over to March 2 must fail even when it is fresh.
+        feb30 = "machine-feb30.json"
+        now = common.parse_iso("2026-03-02T12:00:00Z")
+        self.assertEqual(sync.merge({feb30: self.files[feb30]}, "me", now=now)["machines"], [])
         day = r["days"]["claude"][DAY]
         self.assertEqual(day[MODEL]["input"], 10, "only the good record of MODEL is summed")
         self.assertEqual(day["m-ok"]["input"], 7 * 6)

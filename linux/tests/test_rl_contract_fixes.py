@@ -262,9 +262,14 @@ class TestA117TerminalOutput(Base):
         return self.strict_stdout(cli.cmd_status, None)
 
     def test_status_live_gist_strips_control_and_overlong_fields(self):
-        """Red now: cmd_status parses gist files itself and prints raw machine.name/os/app (ESC, bidi, ZWSP, os×100)."""
+        """Live status must sanitize both machine fields and account captions."""
+        label = "3f3cddd81d01cbc1"
+        hostile = rl.fixture("machine-v11-hostile.json")
+        hostile["updated"] = common.iso_utc()
+        # Keep the hostile account's caption within the per-file cap.
+        hostile["captions"] = {label: hostile["captions"][label]}
         others = {
-            "machine-fixturehostile.json": rl.fixture_text("machine-v11-hostile.json"),
+            "machine-fixturehostile.json": dumps(hostile),
             "machine-r.json": dumps(machine_obj("r", name="\x1b[2Jattack", os="x" * 100, app="linux\u200b9")),
             "machine-b.json": dumps(machine_obj("b", name="ab\u202ecd", os="OS\u009b31m", app="linux 1")),
             "machine-n.json": dumps(machine_obj("n", name="n" * 40, os="Test OS", app="a" * 100)),
@@ -272,6 +277,8 @@ class TestA117TerminalOutput(Base):
         code, out = self.status_with(others)
         self.assertEqual(code, 0)
         self.assertIn("Машины в gist", out, "the live gist path must be exercised")
+        self.assertTrue(any(line.startswith("  • ") and line.endswith(" · " + label) for line in out.splitlines()),
+                        "the hostile account must reach status output")
         self.assertEqual(terminal_unsafe(out), [], "no ESC/C1/bidi/zero-width may reach the terminal")
         for bad in ("\x1b", "\u202e", "\u200b", "\u009b"):
             self.assertNotIn(bad, out)
@@ -463,13 +470,14 @@ class TestA121BrokenAccountByDay(Base):
         now = time.time()
         ts = now - 120
         new_day, old_day = common.day_key(ts), common.day_key(now - 3 * 86400)
+        bad_owner_day = usage.last_days(7, now=now)[0]
         self.write_claude_json(c1.U_A)
         self.transcript(ts)
         old = {"claude-opus-5-5": c1.counts(7)}
         variants = {
             "list": {"claude": []},
             "string": {"claude": "garbage"},
-            "nested": {"claude": {old_day: ["x"], "2026-10-01": {"deep": {"er": 1}}}, "codex": 5},
+            "nested": {"claude": {old_day: ["x"], bad_owner_day: {"deep": {"er": 1}}}, "codex": 5},
             "top-level list": [],
         }
         for what, by_day in variants.items():
