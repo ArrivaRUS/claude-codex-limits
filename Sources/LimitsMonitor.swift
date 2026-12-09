@@ -4765,7 +4765,7 @@ enum PanelMode: Equatable {
     case main, settings, sounds, whatsnew, claudeFix
     case remoteSignIn(ClaudeFixCopy)
 }
-let APP_VERSION = "3.4.3"
+let APP_VERSION = "3.4.4"
 let APP_AUTHOR = "Alex Kovalev"
 /// Poll only at one of the offered intervals. Old 1/5-minute settings migrate to 30 minutes.
 let POLL_DEFAULT: TimeInterval = 1800

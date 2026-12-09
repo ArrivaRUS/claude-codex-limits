@@ -61,7 +61,7 @@ In Simple view, machine names sit below the title, with a freshness dot for each
 
 The interval is this Mac's current fixed/Auto interval or the other machine's published schedule; if unavailable, it is 4 hours. Hover over the header for each source's time and freshness in words. An amber `macbook` beside a green `vps` is normal: while another machine polls the same account freshly, coordination can postpone this Mac's own poll. The card still uses the freshest successful values.
 
-Separately from the dots, a card says when its source machine has not reported for more than 30 minutes, when that machine needs its CLI sign-in renewed (the advice is about that machine, not this Mac), when the provider asked to wait, or when this Mac's own GitHub sync is stalled. The last values stay visible with their age.
+Separately from the dots, a card says when its source machine has not reported for more than 30 minutes, when that machine needs its CLI sign-in renewed (the advice is about that machine, not this Mac), when the provider asked to wait, or when this Mac's own GitHub sync is stalled. The last values stay visible with their age. If a Claude Code or Codex card from another machine needs sign-in, click it to open **Sign in on &lt;machine&gt;** in the panel, with terminal commands and **Copy** buttons. Run the commands on that machine; the card updates automatically after its next poll.
 
 - **Refresh now** on a card whose account is not signed in on this Mac only re-reads GitHub (30-second guard); the Mac never asks Anthropic or OpenAI about such an account.
 - **Coordination.** When one Codex account is signed in on the Mac and on a server, a machine skips its own request while another machine has just polled that account, so the account is not polled twice within 15 minutes. A provider's Retry-After is honoured by every machine of that account (a deadline received from another machine for at most 24 hours).
@@ -182,7 +182,7 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.3 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.4 and **Linux 0.5.2**.
 
 - **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
@@ -194,7 +194,7 @@ Refresh and interval instructions cover macOS 3.4.3 and **Linux 0.5.2**.
 - **Codex reset credits** — if you've banked rate‑limit resets, a small ⟳ badge on the Codex card shows how many you have.
 - **Color warnings** — numbers and gauges turn amber at ≥50% and red at ≥80% of a limit.
 - **Detailed popover** — click the tray icon for ring gauges, exact percentages, and reset times.
-- **Click a card** to open the relevant limits page in your browser.
+- **Click a card** to open the relevant limits page in your browser; a Claude Code or Codex card from another machine that needs sign-in opens **Sign in on &lt;machine&gt;** in the panel.
 - **Choose what this Mac polls.** Settings → **Poll on this computer** offers independent Claude Code and Codex switches in both panel views. A product that is off is not polled and its sign-in and logs are not read on this Mac; its usage from this Mac is excluded from new sync uploads. Accounts of that product from other computers stay visible. Existing local history is kept; re-enabling catches up from the logs. The choice is saved per computer.
 - **One or both** — if only Claude Code or only Codex is set up, the tray and popover collapse to a single row / single card.
 - **Refresh now** — the small icon beside Settings requests fresh limits without waiting for the local schedule or error backoff. Each provider has a 30-second guard and one request at a time; server Retry-After still applies. Status and data time fit inside each card. With GitHub sync on, accounts not signed in on this Mac are refreshed by re-reading GitHub, and the Mac's own Codex account follows the 15-minute floor described in [How Auto polling works](#how-auto-polling-works).
@@ -294,7 +294,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.3.dmg` from the [macOS 3.4.3 release](../../releases/tag/v3.4.3).
+1. Download `ClaudeCodexLimits-3.4.4.dmg` from the [macOS 3.4.4 release](../../releases/tag/v3.4.4).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -336,7 +336,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.3.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.4.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -350,10 +350,10 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.3 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.4 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
-- **Click a card** → open that product's limits page in the browser.
+- **Click a card** → open that product's limits page in the browser; on the Mac, a Claude Code or Codex card from another machine that needs sign-in opens instructions for that machine in the panel.
 - **Refresh now** → click the small icon beside Settings. Manual refresh bypasses the local schedule/error backoff, preserves the selected mode and respects each provider's 30-second guard, active request and server Retry-After. On Linux, opening the panel alone does not request fresh limits.
 - **Read each card's result** → providers finish independently. Unchanged live values count as success; fallback retains the old data time. Use **Retry** on the failed card once its wait ends; its tooltip separates data time from the next automatic attempt.
 - **Restore access on Linux** → follow the affected card's instructions: start `claude` and run `/login`, or run `codex login`. For file read/save errors, check that the CLI runs as your user, its credential file is accessible and disk space is available. Login and permissions are not requested automatically.
@@ -370,7 +370,7 @@ Opening the panel in Auto keeps its schedule. Errors and cached responses extend
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.3.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.4.dmg
 ```
 
 ## Project layout
