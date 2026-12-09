@@ -104,7 +104,7 @@ private func c3Resolve(_ cache: SyncRemoteCache, now: Date, phase: SyncPhase = .
 // C3-01 / Т16, 012: untrusted captions never select an action or destination.
 private func c3C301(_ expect: C3Expect) {
     for product in ["claude", "codex"] {
-        let target = product == "claude" ? "open:https://claude.ai/settings/usage" : "open:https://chatgpt.com/codex/cloud/settings/analytics#usage"
+        let usageTarget = product == "claude" ? "open:https://claude.ai/settings/usage" : "open:https://chatgpt.com/codex/cloud/settings/analytics#usage"
         for (state, status) in [(RemoteCardState.fresh, "error"), (.stale, "ok"), (.signInRequired, "expired"),
                                 (.signInRequired, "signed_out"), (.stale, "error"), (.serviceWait, "rate_limited"), (.offline, "error")] {
             // Raw cached views deliberately bypass caption validation here:
@@ -114,11 +114,12 @@ private func c3C301(_ expect: C3Expect) {
                 expect(!limitCanFix(remote: view), "C3-01 \(product)/\(status): remote recovery is never local CLI recovery")
                 for lang in ["ru", "en"] {
                     let p = c3Presentation(view, language: lang)
+                    let target = state == .signInRequired ? "remotesignin:\(product):\(view.historyKey)" : usageTarget
                     let copy = [p.simpleTitle, p.advancedTitle, p.planBadge, p.machineSuffix, p.sourceLine,
                                 p.statusLine, p.advancedBadge, p.tooltip, p.accessibilityLabel, p.accessibilityValue,
                                 p.cardHit, p.action ?? "", p.paceNotice ?? "", p.sessionResetText].joined(separator: "\n")
                     expect(p.cardHit == target && !["claude login", "claude → /login", "Как починить?", "claudefix"].contains(where: { copy.contains($0) }) && !p.advancedBadge.contains("вход истёк"),
-                           "C3-01 \(product)/\(status)/\(lang): constant usage destination and no local recovery copy")
+                           "C3-01 \(product)/\(status)/\(lang): expected card action and no local recovery copy")
                 }
             }
         }

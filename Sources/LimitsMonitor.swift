@@ -4761,7 +4761,10 @@ func panelMainHeight(_ claude: LimitData, _ codex: LimitData) -> CGFloat {
     if views.isEmpty { return PANEL_H }
     return CGFloat(remoteSimplePanelLayout(views: views, now: remoteRenderNow()).windowHeight)
 }
-enum PanelMode { case main, settings, sounds, whatsnew, claudeFix }
+enum PanelMode: Equatable {
+    case main, settings, sounds, whatsnew, claudeFix
+    case remoteSignIn(ClaudeFixCopy)
+}
 let APP_VERSION = "3.4.3"
 let APP_AUTHOR = "Alex Kovalev"
 /// Poll only at one of the offered intervals. Old 1/5-minute settings migrate to 30 minutes.
@@ -4989,9 +4992,9 @@ let CLAUDE_INSTALL_CMD = "curl -fsSL https://claude.ai/install.sh | bash"
 // Terminal window so the updated PATH takes effect.
 let CLAUDE_PATH_CMD = "echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc"
 
-/// Localized copy for the "Connect Claude Code" walkthrough — a single source shared by
+/// Localized walkthrough copy — a single source shared by
 /// both the drawing pass (`drawClaudeFix`) and the height pass (`claudeFixHeight`).
-struct ClaudeFixCopy {
+struct ClaudeFixCopy: Equatable {
     let title: String        // panel title
     let intro: String        // why the CLI login (not the desktop app)
     let s1: String           // step 1 + its command box
@@ -4999,10 +5002,11 @@ struct ClaudeFixCopy {
     let s2: String           // step 2 + its command box
     let cmd2: String
     let s3: String           // step 3 — sign in
-    let s4: String           // step 4 — come back and refresh
-    let note: String         // the "desktop app won't do" reminder
+    let s4: String           // step 4 — how the card updates
+    let note: String
     let copy: String         // copy-button label
     let copied: String       // copied-confirmation label
+    var showsRefresh: Bool = true
 }
 
 /// Two different problems reach this screen and they need different instructions. A login
@@ -5046,6 +5050,47 @@ func claudeFixStrings(expired: Bool = false) -> ClaudeFixCopy {
                  "Signing into the Claude desktop app won’t work — you need the Claude Code CLI login, which creates the token the monitor reads."),
         copy: tr("Скопировать", "Copy"),
         copied: tr("Скопировано", "Copied"))
+}
+
+func remoteSignInStrings(product: String, machine: String, status: String?, expiredReason: String?) -> ClaudeFixCopy {
+    let isClaude = product == "claude"
+    let name = isClaude ? "Claude Code" : "Codex"
+    let renewsOnStart = isClaude && status == "expired" && expiredReason == "cli_refresh_pending"
+    let intro = renewsOnStart
+        ? tr("Данные карточки \(name) приходят с машины \(machine). Срок входа \(name) на \(machine) истёк, а продлить его может только сам CLI при запуске. На этом Mac ничего делать не нужно.",
+             "This \(name) card shows data from \(machine). The \(name) sign-in on \(machine) has expired, and only the CLI itself can renew it when it starts. Nothing to do on this Mac.")
+        : tr("Данные карточки \(name) приходят с машины \(machine). На \(machine) нет действующего входа \(name), поэтому лимиты там не обновляются. Войти нужно на \(machine) — на этом Mac ничего делать не нужно.",
+             "This \(name) card shows data from \(machine). \(name) has no valid sign-in on \(machine), so the limits there aren't updating. Sign in on \(machine) — nothing to do on this Mac.")
+    let s1 = renewsOnStart
+        ? tr("1. Откройте терминал на \(machine) (например, по ssh) и запустите Claude Code — он сам продлит вход. Затем выйдите командой /exit:",
+             "1. Open a terminal on \(machine) (for example, over ssh) and start Claude Code — it renews the sign-in itself. Then quit with /exit:")
+        : tr("1. Откройте терминал на \(machine) (например, по ssh) и выполните:",
+             "1. Open a terminal on \(machine) (for example, over ssh) and run:")
+    let s2 = renewsOnStart
+        ? tr("2. Если Claude Code попросит войти заново, выполните:", "2. If Claude Code asks you to sign in again, run:")
+        : tr("2. Проверьте вход там же:", "2. Check the sign-in there:")
+    let s3 = isClaude
+        ? tr("3. Команда входа покажет ссылку. Откройте её в браузере на любом компьютере, войдите в нужный аккаунт Claude и, если попросит, вставьте код в терминал на \(machine).",
+             "3. The sign-in command shows a link. Open it in a browser on any computer, sign in to the right Claude account and, if asked, paste the code into the terminal on \(machine).")
+        : tr("3. Команда входа покажет ссылку и код. Откройте ссылку в браузере на любом компьютере, войдите в нужный аккаунт ChatGPT и введите код.",
+             "3. The sign-in command shows a link and a code. Open the link in a browser on any computer, sign in to the right ChatGPT account and enter the code.")
+    let loginCommand = isClaude ? "claude auth login" : "codex login --device-auth"
+    let statusCommand = isClaude ? "claude auth status" : "codex login status"
+    return ClaudeFixCopy(
+        title: tr("Вход на \(machine)", "Sign in on \(machine)"),
+        intro: intro,
+        s1: s1,
+        cmd1: renewsOnStart ? "claude" : loginCommand,
+        s2: s2,
+        cmd2: renewsOnStart ? loginCommand : statusCommand,
+        s3: s3,
+        s4: tr("4. Карточка обновится сама после следующего опроса на \(machine).",
+               "4. The card updates by itself after the next poll on \(machine)."),
+        note: tr("Вход в браузере или в приложении на этом Mac карточку не починит: лимиты публикует \(name) CLI на \(machine).",
+                 "Signing in through a browser or an app on this Mac won't fix this card: \(machine) publishes the limits from its \(name) CLI."),
+        copy: tr("Скопировать", "Copy"),
+        copied: tr("Скопировано", "Copied"),
+        showsRefresh: false)
 }
 
 func gray(_ w: CGFloat, _ a: CGFloat) -> NSColor { NSColor(white: w, alpha: a) }
@@ -5813,21 +5858,20 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
             return
         }
         roundFill(r, 14, gray(1, 0.04)); roundStroke(r, 14, gray(1, 0.06), 1)
-        // Claude sign-in problems (states 1 & 2) make the whole card tap-to-fix; everything
-        // else opens the product's usage page in the browser.
         let canFix = view.map { limitCanFix(remote: $0) } ?? limitCanFix(product: product, auth: d.auth)
-        hits.append(Hit(id: canFix ? "claudefix" : "open:\(url)", rect: r, tooltip: view?.caption))
+        let header = view.map { account in
+            cardPresentation(account, narrow: w < 300,
+                productAccountCount: cardViews.filter { $0.product == account.product }.count)
+        }
+        let cardHit = (remote ? header?.cardHit : nil) ?? (canFix ? "claudefix" : "open:\(url)")
+        hits.append(Hit(id: cardHit, rect: r, tooltip: view?.caption))
         if let img = loadCGImage(assetPath(icon)) { ctx.draw(img, in: rectTL(x + 14, cardsTop + 13, 18, 18)) }
         text(fitAttr(name, maxW: w - 64) { attr($0, 12.5, .semibold, gray(1, 0.9)) }, x: x + 39, topY: cardsTop + 15)
-        if let view = view {
-            let header = cardPresentation(view, narrow: w < 300,
-                productAccountCount: cardViews.filter { $0.product == view.product }.count)
-            if let sources = header.sourceHeader {
-                let headerRect = rectTL(x + 39, cardsTop + 15 + CGFloat(REMOTE_SIMPLE_HEADER_EXTRA), w - 64, 14)
-                drawRemoteSourceHeader(ctx, header: sources, in: headerRect,
-                    font: NSFont.systemFont(ofSize: 10.5, weight: .regular, width: .condensed))
-                hits.append(Hit(id: "sourceheader:" + product + ":" + view.historyKey, rect: rectTL(x + 14, cardsTop + 13, w - 28, 31), tooltip: sources.tooltip))
-            }
+        if let view = view, let sources = header?.sourceHeader {
+            let headerRect = rectTL(x + 39, cardsTop + 15 + CGFloat(REMOTE_SIMPLE_HEADER_EXTRA), w - 64, 14)
+            drawRemoteSourceHeader(ctx, header: sources, in: headerRect,
+                font: NSFont.systemFont(ofSize: 10.5, weight: .regular, width: .condensed))
+            hits.append(Hit(id: "sourceheader:" + product + ":" + view.historyKey, rect: rectTL(x + 14, cardsTop + 13, w - 28, 31), tooltip: sources.tooltip))
         }
 
         hits += drawQuotaCardFooter(ctx, card: r, data: d, product: product, view: view)
@@ -6594,7 +6638,8 @@ private func drawAdvancedBody(_ ctx: CGContext, size: CGSize, claude: LimitData,
         }
         let arrow = rectTL(322, y0 + 3, 12, 12)
         drawSF(ctx, "arrow.up.forward", in: arrow, gray(1, 0.34), weight: .semibold)
-        hits.append(Hit(id: canFix ? "claudefix" : "open:\(c.url)", rect: canFix || remote ? card : arrow.insetBy(dx: -8, dy: -8), tooltip: c.account?.caption))
+        let cardHit = (remote ? presentation?.cardHit : nil) ?? (canFix ? "claudefix" : "open:\(c.url)")
+        hits.append(Hit(id: cardHit, rect: canFix || remote ? card : arrow.insetBy(dx: -8, dy: -8), tooltip: c.account?.caption))
         var ry = y + 29
         do {
             let notice = remote && c.account?.state == .signedOut ? "" : limitSnapshotNotice(c.data, now: REMOTE_ACCOUNT_FRAME?.now ?? Date())
@@ -7483,8 +7528,7 @@ let CFIX_LABEL_H: CGFloat = 15          // copy-label row
 /// Every wrapped block height + the panel total, computed once and shared by the height
 /// pass (`claudeFixHeight`) and the draw pass (`drawClaudeFix`) so they can never drift.
 struct CFixMetrics { let introH, s1H, box1H, s2H, box2H, s3H, noteH, s4H, total: CGFloat }
-func claudeFixMetrics(expired: Bool = false) -> CFixMetrics {
-    let c = claudeFixStrings(expired: expired)
+func claudeFixMetrics(_ c: ClaudeFixCopy) -> CFixMetrics {
     let contentW = PANEL_W - CFIX_PAD * 2
     let monoW = contentW - CFIX_BOX_PADX * 2
     let white = cg(gray(1, 0.9))
@@ -7508,12 +7552,12 @@ func claudeFixMetrics(expired: Bool = false) -> CFixMetrics {
     y += noteH + 12
     y += s4H + 10
     return CFixMetrics(introH: introH, s1H: s1H, box1H: box1H, s2H: s2H, box2H: box2H,
-                       s3H: s3H, noteH: noteH, s4H: s4H, total: y + CFIX_FOOTER)
+                       s3H: s3H, noteH: noteH, s4H: s4H, total: y + (c.showsRefresh ? CFIX_FOOTER : 0))
 }
-func claudeFixHeight(expired: Bool = false) -> CGFloat { claudeFixMetrics(expired: expired).total }
+func claudeFixHeight(_ copy: ClaudeFixCopy) -> CGFloat { claudeFixMetrics(copy).total }
 
 @discardableResult
-func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, expired: Bool = false) -> [Hit] {
+func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, copy c: ClaudeFixCopy) -> [Hit] {
     let W = size.width, H = size.height
     var hits: [Hit] = []
     let cs = CGColorSpaceCreateDeviceRGB()
@@ -7522,8 +7566,7 @@ func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, expired: 
     let green = NSColor(srgbRed: 0.3, green: 0.8, blue: 0.45, alpha: 1)
     let orange = NSColor(srgbRed: 1.0, green: 0.62, blue: 0.18, alpha: 1)
     let mono = gray(1, 0.9)
-    let m = claudeFixMetrics(expired: expired)
-    let c = claudeFixStrings(expired: expired)
+    let m = claudeFixMetrics(c)
     let contentW = PANEL_W - CFIX_PAD * 2
     let monoW = contentW - CFIX_BOX_PADX * 2
 
@@ -7615,6 +7658,7 @@ func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, expired: 
     wrapped(attr(c.note, 11, .regular, textLo), x: CFIX_PAD, topY: y, width: contentW, height: m.noteH); y += m.noteH + 12
     wrapped(attr(c.s4, 12, .medium, textHi), x: CFIX_PAD, topY: y, width: contentW, height: m.s4H)
 
+    guard c.showsRefresh else { return hits }
     // footer: divider + Refresh
     hdiv(CFIX_PAD, W - CFIX_PAD, H - CFIX_FOOTER + 8)
     let pillH: CGFloat = 30
@@ -7692,7 +7736,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     var onProductsChanged: (() -> Void)?
     var onViewChanged: (() -> Void)?     // Simple ↔ Advanced switched
     var mode: PanelMode = .main
-    // "Connect Claude Code" walkthrough: which command was just copied (transient tick)
+    // Walkthroughs: which command was just copied (transient tick)
     var copiedCmd: String?
     var copiedTimer: Timer?
     // "What's new" screen state
@@ -7719,6 +7763,19 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
+    private func showRemoteSignIn(_ hitID: String) {
+        guard mode == .main else { return }
+        // The history key can itself contain a colon (for example l:legacy).
+        let parts = hitID.split(separator: ":", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 3,
+              let view = displayAccountViews(claude, codex).first(where: { $0.product == parts[1] && $0.historyKey == parts[2] }),
+              !view.isLocal, view.state == .signInRequired else { return }
+        let source = view.data.source
+        let copy = remoteSignInStrings(product: view.product, machine: remoteStatusMachine(view),
+                                       status: source?.status, expiredReason: source?.expiredReason)
+        setMode(.remoteSignIn(copy))
+    }
+
     /// Resize the panel (anchored at its top edge) to fit the current mode/state.
     func resizeToContent() {
         var targetH = mainPanelHeight(claude, codex)
@@ -7735,7 +7792,10 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             notesViewportH = targetH - WN_HEADER - WN_FOOTER
         } else if mode == .claudeFix {
             let screenMax = (window?.screen?.visibleFrame.height ?? 800) - 40
-            targetH = min(screenMax, claudeFixHeight(expired: claude.auth == .expired))
+            targetH = min(screenMax, claudeFixHeight(claudeFixStrings(expired: claude.auth == .expired)))
+        } else if case .remoteSignIn(let copy) = mode {
+            let screenMax = (window?.screen?.visibleFrame.height ?? 800) - 40
+            targetH = min(screenMax, claudeFixHeight(copy))
         }
         if mode == .main || mode == .settings, let screen = window?.screen ?? NSScreen.main {
             targetH = min(targetH, screen.visibleFrame.height - 24)
@@ -7773,22 +7833,25 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
                                 viewportH: notesViewportH, about: about)
         } else if mode == .claudeFix {
             hits = drawClaudeFix(ctx, size: bounds.size, copiedCmd: copiedCmd,
-                                 expired: claude.auth == .expired)
-        } else {
-            let contentHeight = mainPanelHeight(claude, codex)
+                                 copy: claudeFixStrings(expired: claude.auth == .expired))
+        } else if let contentHeight = scrollableContentHeight() {
             let excess = max(0, contentHeight - bounds.height)
             mainScroll = min(excess, max(0, mainScroll))
             let offset = bounds.height - contentHeight + mainScroll
             ctx.saveGState(); ctx.clip(to: bounds); ctx.translateBy(x: 0, y: offset)
             let size = CGSize(width: bounds.width, height: contentHeight)
-            hits = advancedEnabled()
-                ? drawAdvanced(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
-                : drawPanel(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
+            if case .remoteSignIn(let copy) = mode {
+                hits = drawClaudeFix(ctx, size: size, copiedCmd: copiedCmd, copy: copy)
+            } else {
+                hits = advancedEnabled()
+                    ? drawAdvanced(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
+                    : drawPanel(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
+            }
             ctx.restoreGState()
             hits = hits.map { Hit(id: $0.id, rect: $0.rect.offsetBy(dx: 0, dy: offset), tooltip: $0.tooltip) }
             updateContentScroller(contentHeight)
         }
-        if mode != .main && mode != .settings { mainScroller?.isHidden = true }
+        if mode == .sounds || mode == .whatsnew || mode == .claudeFix { mainScroller?.isHidden = true }
 
         let actionHits = mode == .main ? hits.filter { isQuotaAction($0.id) || $0.id.hasPrefix("iv") } : []
         for button in quotaButtons where !actionHits.contains(where: { $0.id == button.identifier?.rawValue }) {
@@ -7919,8 +7982,13 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         alert.addButton(withTitle: tr("Понятно", "OK")); alert.runModal()
     }
 
-    private func scrollableContentHeight() -> CGFloat {
-        mode == .settings ? settingsTotalHeight(about) : mainPanelHeight(claude, codex)
+    private func scrollableContentHeight() -> CGFloat? {
+        switch mode {
+        case .settings: return settingsTotalHeight(about)
+        case .main: return mainPanelHeight(claude, codex)
+        case .remoteSignIn(let copy): return claudeFixHeight(copy)
+        default: return nil
+        }
     }
     private func updateContentScroller(_ contentHeight: CGFloat) {
         let excess = max(0, contentHeight - bounds.height)
@@ -7935,12 +8003,13 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         scroller.doubleValue = Double(mainScroll / excess); scroller.isHidden = false
     }
     @objc private func mainScrolled(_ sender: NSScroller) {
-        let excess = max(0, scrollableContentHeight() - bounds.height)
+        guard let contentHeight = scrollableContentHeight() else { return }
+        let excess = max(0, contentHeight - bounds.height)
         mainScroll = CGFloat(sender.doubleValue) * excess; needsDisplay = true
     }
     override func scrollWheel(with event: NSEvent) {
-        if mode == .main || mode == .settings {
-            let excess = max(0, scrollableContentHeight() - bounds.height)
+        if let contentHeight = scrollableContentHeight() {
+            let excess = max(0, contentHeight - bounds.height)
             mainScroll = min(excess, max(0, mainScroll - event.scrollingDeltaY)); needsDisplay = true
             return
         }
@@ -8116,7 +8185,9 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             case "claudefix": setMode(.claudeFix)
             case "fixrefresh": onRefresh?(); setMode(.main)
             default:
-                if h.id.hasPrefix("syncsettings:") {
+                if h.id.hasPrefix("remotesignin:") {
+                    showRemoteSignIn(h.id)
+                } else if h.id.hasPrefix("syncsettings:") {
                     showGitHubSettings()
                 } else if h.id.hasPrefix("edit:") {
                     beginCaptionEdit(String(h.id.dropFirst(5)))
@@ -9878,16 +9949,17 @@ if CommandLine.arguments.contains("--panel-preview") {
     var cOut = LimitData(); cOut.present = true; cOut.auth = .loggedOut
     renderPanel(cOut, x, "/tmp/panel_claude_loggedout.png")
     // …and the expanded "Connect Claude Code" walkthrough itself.
-    let fixH = claudeFixHeight()
+    let fixCopy = claudeFixStrings()
+    let fixH = claudeFixHeight(fixCopy)
     if let ctx = bitmapContext(Int(PANEL_W * s), Int(fixH * s)) {
         ctx.scaleBy(x: s, y: s)
-        _ = drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: fixH), copiedCmd: nil)
+        _ = drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: fixH), copiedCmd: nil, copy: fixCopy)
         if let img = ctx.makeImage() { savePNG(img, "/tmp/panel_claude_fix.png") }
     }
     // and the same walkthrough with the install command showing its "copied" tick
     if let ctx = bitmapContext(Int(PANEL_W * s), Int(fixH * s)) {
         ctx.scaleBy(x: s, y: s)
-        _ = drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: fixH), copiedCmd: CLAUDE_INSTALL_CMD)
+        _ = drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: fixH), copiedCmd: CLAUDE_INSTALL_CMD, copy: fixCopy)
         if let img = ctx.makeImage() { savePNG(img, "/tmp/panel_claude_fix_copied.png") }
     }
     print("panel preview written"); exit(0)

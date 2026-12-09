@@ -1229,7 +1229,7 @@ private func remoteDisplayText(_ text: String, limit: Int) -> String {
     let scalars = text.precomposedStringWithCanonicalMapping.unicodeScalars.filter { !RemoteLimitsWire.isUnsafe($0) }
     return String(String.UnicodeScalarView(scalars.prefix(limit)))
 }
-private func remoteStatusMachine(_ view: AccountView) -> String {
+func remoteStatusMachine(_ view: AccountView) -> String {
     remoteDisplayText(view.data.source?.statusMachineName ?? view.data.source?.machineName ?? view.machines.first ?? "?", limit: 16)
 }
 func remoteCardLine2(_ view: AccountView, state: RemoteCardState, phase: RemoteManualPhase,
@@ -1382,7 +1382,8 @@ func remoteCardPresentation(_ view: AccountView, sync: ReaderSyncState, language
         statusLine: line2, statusTone: line2.isEmpty ? "none" : (tone == "none" ? "textMid" : tone), advancedBadge: badge,
         action: state == .syncStalled || state == .signedOut ? "syncsettings" : nil,
         tooltip: tooltip, accessibilityLabel: caption, accessibilityValue: tooltip,
-        cardHit: "open:" + remoteCardActionURL(product: view.product),
+        cardHit: !view.isLocal && state == .signInRequired ? "remotesignin:\(view.product):\(view.historyKey)"
+            : "open:" + remoteCardActionURL(product: view.product),
         paceNotice: remotePaceTimeValid(view.data, now: now) ? nil : t("Нет свежих данных · темп не считаем", "No fresh data · pace paused"),
         sessionResetText: reset, sessionDimmed: metricIsStale(view.data, metric: "session", now: now), showsValues: state != .signedOut)
 }
