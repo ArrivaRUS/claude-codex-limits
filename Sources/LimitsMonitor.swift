@@ -5347,6 +5347,9 @@ func migrateProductSubscriptionPrices(_ subscriptions: [HistorySubscription], de
     let stored = defaults.object(forKey: "productSubscriptionUSD") as? [String: Double] ?? [:]
     if prices != stored { defaults.set(prices, forKey: "productSubscriptionUSD") }
 }
+func subscriptionPriceChoices(_ product: String) -> [Double] {
+    product == "claude" ? [20, 100, 200] : [20, 100, 200, 500]
+}
 func setProductSubscriptionPrice(_ product: String, usd: Double, defaults: UserDefaults = .standard) {
     guard ["claude", "codex"].contains(product), usd.isFinite, usd >= 0 else { return }
     var prices = defaults.object(forKey: "productSubscriptionUSD") as? [String: Double] ?? [:]
@@ -7190,7 +7193,7 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
         }
         let priced = settings.subscriptions
         for (i, subscription) in priced.enumerated() {
-            subRow(i, subscription, subscription.product == "claude" ? [20, 100, 200] : [8, 20, 100, 200])
+            subRow(i, subscription, subscriptionPriceChoices(subscription.product))
             if i + 1 < priced.count { hdiv(cardX + 14, cardX + cardW, SET_SUB_TOP + CGFloat(i + 1) * SET_ROW_H) }
         }
     }
