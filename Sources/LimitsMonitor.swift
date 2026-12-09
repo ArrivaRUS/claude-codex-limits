@@ -8493,6 +8493,18 @@ final class PanelController {
 
 // MARK: - Reset sounds
 
+private func dispatchAppKitSelfTestClick(_ down: NSEvent, release: NSEvent) {
+    // Queue the release first: native controls may track the mouse synchronously.
+    NSApp.postEvent(release, atStart: false)
+    NSApp.sendEvent(down)
+    // Clear the queued release if the recipient returned without tracking.
+    while let queued = NSApp.nextEvent(matching: .leftMouseUp, until: Date.distantPast,
+                                       inMode: .default, dequeue: true) {
+        NSApp.sendEvent(queued)
+        if queued.windowNumber == release.windowNumber && queued.eventNumber == release.eventNumber { break }
+    }
+}
+
 // C5-12: real WindowServer/field-editor checks, intentionally after AppKit.
 // MemorySelfTestDefaults and a synthetic frame keep this off credentials/network.
 func runCaptionEditorAppKitSelfTests(report: ((Bool, String) -> Void)? = nil) -> Int {
@@ -8594,17 +8606,7 @@ func runCaptionEditorAppKitSelfTests(report: ((Bool, String) -> Void)? = nil) ->
             context: nil, eventNumber: number, clickCount: 1, pressure: 0) else {
             check(false, "C5-12 native mouse event allocation (\(phase))"); return
         }
-        // Queue the release FIRST: sendEvent(down) can synchronously enter
-        // NSControlTrackMouse and cannot return to send a later mouseUp itself.
-        NSApp.postEvent(release, atStart: false)
-        NSApp.sendEvent(event)
-        // Custom hits/monitors may finish without tracking. Dispatch any queued
-        // release now, so it cannot terminate a subsequent control's tracking.
-        while let queued = NSApp.nextEvent(matching: .leftMouseUp, until: Date.distantPast,
-                                           inMode: .default, dequeue: true) {
-            NSApp.sendEvent(queued)
-            if queued.windowNumber == target.windowNumber && queued.eventNumber == number { break }
-        }
+        dispatchAppKitSelfTestClick(event, release: release)
         check(controller.localPointerEventCount > before,
               "C5-12 NSApp.sendEvent traverses installed local monitor (\(phase), before=\(before), after=\(controller.localPointerEventCount))")
     }
@@ -8797,14 +8799,23 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
         check(false, "Remote sign-in AppKit requires memory-only preferences"); return
     }
     let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW, savedSync = SYNC_PREVIEW
+    let policy = NSApp.activationPolicy()
     var preferences = saved
-    preferences["lang"] = "en"; preferences["advHistExpanded"] = false
+    preferences["lang"] = "en"; preferences["advanced"] = false
+    preferences["hiddenAccounts"] = [String]()
     defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
-    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    _ = NSApp.setActivationPolicy(.accessory)
+    defer {
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews; SYNC_PREVIEW = savedSync
+        _ = NSApp.setActivationPolicy(policy)
+    }
 
-    let now = Date(timeIntervalSince1970: 1_793_462_400)
+    let now = Date()
     let zone = TimeZone(secondsFromGMT: 0)!
     let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    SYNC_PREVIEW = SyncUIState(phase: .on, lastSync: now)
     let source = RemoteSource(machineId: "fixture-machine", machineName: "snapshot-host",
         status: "expired", lastSeenAt: now, statusMachineName: "vps;\n$(fixture)-0123456789",
         expiredReason: "cli_refresh_pending")
@@ -8822,28 +8833,47 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
     var offline = claude
     offline.state = .offline
     offline.data.source?.lastSeenAt = now.addingTimeInterval(-3600)
+    var expiredLogin = claude
+    expiredLogin.data.source?.statusMachineName = "vps"
+    expiredLogin.data.source?.expiredReason = "signin_required"
+    var signedOut = expiredLogin
+    signedOut.data.source?.status = "signed_out"
+    signedOut.data.source?.expiredReason = nil
 
     let claudeID = "remotesignin:claude:fixture:foreign"
-    let codexID = "remotesignin:codex:fixture:foreign"
     let claudeCopy = remoteSignInStrings(product: "claude", machine: "vps;$(fixture)-0",
         status: "expired", expiredReason: "cli_refresh_pending")
     let codexCopy = remoteSignInStrings(product: "codex", machine: "vps",
         status: "expired", expiredReason: "cli_refresh_pending")
-    let cases: [(name: String, hit: String, views: [AccountView], mode: PanelMode)] = [
-        ("01 Claude uses the sanitized status machine and opens no URL", claudeID, [codex, otherClaude, claude], .remoteSignIn(claudeCopy)),
-        ("02 Codex opens its own instructions and no URL", codexID, [claude, codex], .remoteSignIn(codexCopy)),
-        ("03 missing history key stays on main and opens no URL", claudeID, [otherClaude], .main),
-        ("04 missing product stays on main and opens no URL", claudeID, [codex], .main),
-        ("05 now-local account stays on main and opens no URL", claudeID, [local], .main),
-        ("06 now-offline account stays on main and opens no URL", claudeID, [offline], .main)
+    let expiredLoginCopy = remoteSignInStrings(product: "claude", machine: "vps",
+        status: "expired", expiredReason: "signin_required")
+    let signedOutCopy = remoteSignInStrings(product: "claude", machine: "vps",
+        status: "signed_out", expiredReason: nil)
+    enum ClickTarget {
+        case footer(id: String, firstCommand: String, secondCommand: String)
+        case staleHit(String)
+    }
+    let claudeLogin = ClickTarget.footer(id: "quotafeedback:claude",
+        firstCommand: "claude auth login", secondCommand: "claude auth status")
+    let cases: [(name: String, target: ClickTarget, views: [AccountView], mode: PanelMode)] = [
+        ("01 Claude expired / cli_refresh_pending (sanitized status machine)",
+         .footer(id: "quotafeedback:claude:fixture:foreign", firstCommand: "claude", secondCommand: "claude auth login"),
+         [codex, otherClaude, claude], .remoteSignIn(claudeCopy)),
+        ("02 Codex expired / cli_refresh_pending",
+         .footer(id: "quotafeedback:codex", firstCommand: "codex login --device-auth", secondCommand: "codex login status"),
+         [claude, codex], .remoteSignIn(codexCopy)),
+        ("03 missing history key", .staleHit(claudeID), [otherClaude], .main),
+        ("04 missing product", .staleHit(claudeID), [codex], .main),
+        ("05 now-local account", .staleHit(claudeID), [local], .main),
+        ("06 now-offline account", .staleHit(claudeID), [offline], .main),
+        ("07 Claude expired / signin_required", claudeLogin, [expiredLogin], .remoteSignIn(expiredLoginCopy)),
+        ("08 Claude signed_out", claudeLogin, [signedOut], .remoteSignIn(signedOutCopy))
     ]
-    let bounds = NSRect(x: 0, y: 0, width: PANEL_W, height: PANEL_H)
-    let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    let controller = PanelController()
+    let window = controller.panel, view = controller.view
     window.isReleasedWhenClosed = false
     defer { window.close() }
-    let view = LimitsPanelView(frame: bounds)
     view.claude = LimitData(present: false); view.codex = LimitData(present: false)
-    window.contentView = view
     var opened: [String] = []
     view.onOpenURL = { opened.append($0) }
     for (index, test) in cases.enumerated() {
@@ -8852,13 +8882,30 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
         let frame = RemoteAccountFrame(now: now, sync: sync, allViews: test.views,
             visibleViews: test.views, displayedViews: test.views)
         withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) {
-            view.mode = .main
+            // draw captures a new frame via the preview seam. Keep the scoped
+            // frame too, so mouseDown reads these fixtures including raw status data.
+            REMOTE_ACCOUNT_VIEWS_PREVIEW = test.views
             opened.removeAll()
-            // Keep the original hit as the live account frame changes. The bitmap
-            // suite checks where this hit comes from. Here only mouseDown routes it.
-            let target = CGRect(x: 16, y: 16, width: 158, height: 80)
-            view.hits = [Hit(id: test.hit, rect: target)]
-            let point = view.convert(CGPoint(x: target.midX, y: target.midY), to: nil)
+            let rect: CGRect
+            switch test.target {
+            case .footer(let id, _, _):
+                view.setMode(.main)
+                window.orderFrontRegardless()
+                view.displayIfNeeded()
+                guard let footer = view.hits.first(where: { $0.id == id }) else {
+                    check(false, label + " rendered footer exists"); return
+                }
+                rect = footer.rect
+                let center = CGPoint(x: rect.midX, y: rect.midY)
+                let receiver = view.hitTest(view.convert(center, to: view.superview))
+                check(view.bounds.contains(center) && receiver === view, label + " native footer hit targets the panel view")
+            case .staleHit(let id):
+                // Simulate a click on the old card hit after the live frame changed.
+                view.mode = .main
+                rect = CGRect(x: 16, y: 16, width: 158, height: 80)
+                view.hits = [Hit(id: id, rect: rect)]
+            }
+            let point = view.convert(CGPoint(x: rect.midX, y: rect.midY), to: nil)
             let timestamp = ProcessInfo.processInfo.systemUptime
             guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point,
                 modifierFlags: [], timestamp: timestamp, windowNumber: window.windowNumber,
@@ -8868,9 +8915,19 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
                 context: nil, eventNumber: index + 1, clickCount: 1, pressure: 0) else {
                 check(false, label + " (mouse event allocation)"); return
             }
-            view.mouseDown(with: down)
-            view.mouseUp(with: up)
-            check(view.mode == test.mode && opened.isEmpty, label)
+            switch test.target {
+            case .footer(_, let firstCommand, let secondCommand):
+                dispatchAppKitSelfTestClick(down, release: up)
+                check(view.mode == test.mode && opened.isEmpty, label + " window click opens the expected mode with no URL")
+                view.needsDisplay = true
+                view.displayIfNeeded()
+                check(k344HasWalkthroughHits(view.hits, firstCommand: firstCommand, secondCommand: secondCommand),
+                      label + " rendered walkthrough has back and ordered copy hits")
+            case .staleHit:
+                view.mouseDown(with: down)
+                view.mouseUp(with: up)
+                check(view.mode == test.mode && opened.isEmpty, label + " stale click stays on main with no URL")
+            }
         }
     }
 }

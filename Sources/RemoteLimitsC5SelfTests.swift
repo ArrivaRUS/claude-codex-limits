@@ -1266,6 +1266,14 @@ private func k344CheckCopy(_ actual: ClaudeFixCopy, _ expected: ClaudeFixCopy, l
     check(changed.isEmpty, label + (changed.isEmpty ? "" : " (different: " + changed.joined(separator: ", ") + ")"))
 }
 
+func k344HasWalkthroughHits(_ hits: [Hit], firstCommand: String, secondCommand: String) -> Bool {
+    guard let first = hits.first(where: { $0.id == "copy:" + firstCommand }),
+          let second = hits.first(where: { $0.id == "copy:" + secondCommand }) else { return false }
+    // AppKit's y axis grows upward. The first box must be entirely above the second.
+    return first.rect.minY > second.rect.maxY && hits.contains { $0.id == "back" }
+        && !hits.contains { $0.id == "fixrefresh" || $0.id.hasPrefix("open:") }
+}
+
 // Keep actual bitmap drawing after NSApplication initialization. The returned
 // block receives the AppKit tail's check so its render checks are counted there.
 private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
@@ -1299,6 +1307,10 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
         return (input.reason ?? input.status, views, ids)
     }
     let otherStates: [RemoteCardState] = [.fresh, .stale, .serviceWait, .offline, .syncStalled, .signedOut]
+    func otherStateView(_ product: String, _ state: RemoteCardState) -> AccountView {
+        AccountView(product: product, label: nil, historyKey: "fixture:other", caption: "Fixture",
+            data: LimitData(), isLocal: false, tier: nil, usageDays: [:], machines: ["vps"], state: state)
+    }
     let copyInputs: [(variant: K344CopyVariant, product: String, status: String, reason: String?)] = [
         (.claudeLogin, "claude", "expired", "signin_required"),
         (.claudeLogin, "claude", "signed_out", nil),
@@ -1331,9 +1343,8 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
         }
         for (product, url) in products {
             for state in otherStates {
-                let view = AccountView(product: product, label: nil, historyKey: "fixture:other", caption: "Fixture",
-                    data: LimitData(), isLocal: false, tier: nil, usageDays: [:], machines: ["vps"], state: state)
-                check(presentation(view).cardHit == url, "K344-02 \(language)/\(product)/\(state): foreign usage hit")
+                check(presentation(otherStateView(product, state)).cardHit == url,
+                      "K344-02 \(language)/\(product)/\(state): foreign usage hit")
             }
         }
         for input in copyInputs {
@@ -1393,9 +1404,9 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
                 return (hits, slots.map { CGRect(x: $0.minX, y: height - $0.maxY, width: $0.width, height: $0.height) })
             }
         }
-        func fixHits(_ copy: ClaudeFixCopy, height: CGFloat) -> [String] {
+        func fixHits(_ copy: ClaudeFixCopy, height: CGFloat) -> [Hit] {
             guard let ctx = bitmapContext(Int(PANEL_W), Int(ceil(height))) else { return [] }
-            return drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: height), copiedCmd: nil, copy: copy).map { $0.id }
+            return drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: height), copiedCmd: nil, copy: copy)
         }
         for language in languages {
             AppKitSelfTestWatchdog.shared.begin("K344 bitmap checks " + language)
@@ -1422,6 +1433,27 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
                         check(selected == id, "\(footerCheck) \(label): center of the status footer chooses the card hit")
                     }
                 }
+                for state in otherStates {
+                    let drawn = render(products.map { otherStateView($0.0, state) }, advanced: advanced)
+                    for (index, entry) in products.enumerated() {
+                        let (product, url) = entry
+                        let label = "\(language)/\(style)/\(product)/\(state)"
+                        let card = drawn.cards.indices.contains(index) ? drawn.cards[index] : nil
+                        let bodyHit = card.flatMap {
+                            panelHit(at: CGPoint(x: $0.midX, y: $0.midY), hits: drawn.hits)
+                        }
+                        check(bodyHit?.id == url && bodyHit?.rect == card,
+                              "K344-15 \(label): center and bounds of foreign card use its product URL")
+                        if state == .syncStalled || state == .signedOut {
+                            let footer = drawn.hits.first { $0.id == "quotafeedback:" + product }
+                            let footerHit = footer.flatMap {
+                                panelHit(at: CGPoint(x: $0.rect.midX, y: $0.rect.midY), hits: drawn.hits)
+                            }
+                            check(footerHit?.id == "syncsettings:" + product,
+                                  "K344-16 \(label): center of footer opens GitHub settings for its product")
+                        }
+                    }
+                }
                 for (name, auth) in localCases {
                     let local = AccountView(product: "claude", label: nil, historyKey: "fixture:local", caption: "Local fixture",
                         data: LimitData(auth: auth), isLocal: true, tier: nil, usageDays: [:], machines: ["mac"], state: .fresh)
@@ -1436,9 +1468,8 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
                 let expected = k344ExpectedRemoteCopy(variant, language: language)
                 let height = claudeFixHeight(actual)
                 let hits = fixHits(actual, height: height)
-                check(hits.contains("back") && hits.contains("copy:" + expected.cmd1) && hits.contains("copy:" + expected.cmd2)
-                      && !hits.contains("fixrefresh") && !hits.contains { $0.hasPrefix("open:") },
-                      "K344-11 \(language)/\(variant.rawValue): remote walkthrough hits")
+                check(k344HasWalkthroughHits(hits, firstCommand: expected.cmd1, secondCommand: expected.cmd2),
+                      "K344-11 \(language)/\(variant.rawValue): remote walkthrough hits and command order")
                 var withRefresh = actual
                 withRefresh.showsRefresh = true
                 check(claudeFixHeight(withRefresh) == height + CFIX_FOOTER,
@@ -1446,7 +1477,7 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
             }
             for (name, auth) in localCases {
                 let copy = claudeFixStrings(expired: auth == .expired)
-                check(copy.showsRefresh && fixHits(copy, height: claudeFixHeight(copy)).contains("fixrefresh"),
+                check(copy.showsRefresh && fixHits(copy, height: claudeFixHeight(copy)).contains { $0.id == "fixrefresh" },
                       "K344-14 \(language)/\(name): existing Claude walkthrough has Refresh")
             }
         }
