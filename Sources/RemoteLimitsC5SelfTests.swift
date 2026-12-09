@@ -1165,54 +1165,68 @@ private func k343ObservedExpiredCards(_ check: C5Check, publisherPath: String) {
     }
 }
 
-private enum K344CopyVariant: String, CaseIterable {
-    case claudeLogin = "Claude A", claudeRenewal = "Claude B", codexLogin = "Codex A"
+enum K344CopyVariant: String, CaseIterable {
+    case claudeLogin = "Claude A", claudeRenewal = "Claude B", codexLogin = "Codex A", codexRenewal = "Codex B"
 }
 
-private func k344ExpectedRemoteCopy(_ variant: K344CopyVariant, language: String) -> ClaudeFixCopy {
-    // Approved text for the fixture machine "vps". Keep the expected variant
-    // independent of the status/reason predicates in remoteSignInStrings.
+func k344ExpectedRemoteCopy(_ variant: K344CopyVariant, language: String, machine: String = "vps") -> ClaudeFixCopy {
+    // Approved text, selected explicitly by the test fixture.
     func t(_ ru: String, _ en: String) -> String { language == "en" ? en : ru }
-    let intro: String, s1: String, s2: String, s3: String, note: String
+    let product = variant == .claudeLogin || variant == .claudeRenewal ? "Claude Code" : "Codex"
+    let intro: String
+    switch variant {
+    case .claudeLogin, .codexLogin:
+        intro = t("Машина \(machine) сообщила о проблеме со входом в \(product). Войдите на \(machine). На этом Mac ничего делать не нужно.",
+                  "The machine \(machine) reported a \(product) sign-in problem. Sign in on \(machine). Nothing to do on this Mac.")
+    case .claudeRenewal, .codexRenewal:
+        intro = t("Машина \(machine) сообщила, что срок входа в \(product) истёк. \(product) может продлить вход на этой машине. На этом Mac ничего делать не нужно.",
+                  "The machine \(machine) reported that the \(product) sign-in has expired. \(product) can renew the sign-in on that machine. Nothing to do on this Mac.")
+    }
+    let openTerminal = t("1. Откройте терминал на \(machine) (например, по ssh) и выполните:",
+                         "1. Open a terminal on \(machine) (for example, over ssh) and run:")
+    let claudeLink = t("Команда входа покажет ссылку. Откройте её в браузере на любом компьютере и войдите в нужный аккаунт Claude. Если появится запрос кода, вставьте код в терминал на \(machine).",
+                       "The sign-in command shows a link. Open it in a browser on any computer and sign in to the right Claude account. If prompted for a code, paste it into the terminal on \(machine).")
+    let codexLink = t("Команда входа покажет ссылку и код. Откройте ссылку в браузере на любом компьютере. Войдите в нужный аккаунт ChatGPT и введите код.",
+                      "The sign-in command shows a link and a code. Open the link in a browser on any computer. Sign in to the right ChatGPT account and enter the code.")
+    let verifySignIn = t("Когда команда входа сообщит об успехе, проверьте вход в том же терминале:",
+                         "When the sign-in command reports success, check the sign-in in the same terminal:")
+    let deviceCodeHelp = t("Если вход по коду устройства отключён, включите его в настройках безопасности личного аккаунта ChatGPT. Для рабочего аккаунта попросите администратора включить его в разрешениях рабочего пространства. После включения повторите команду входа.",
+                           "If device code login is disabled, enable it in your personal ChatGPT account's security settings. For a work account, ask an admin to enable it in workspace permissions. After it is enabled, run the sign-in command again.")
+    let s1: String, s2: String, s3: String
     let cmd1: String, cmd2: String
     switch variant {
     case .claudeLogin:
-        intro = t("Данные карточки Claude Code приходят с машины vps. На vps нет действующего входа Claude Code, поэтому лимиты там не обновляются. Войти нужно на vps — на этом Mac ничего делать не нужно.",
-                  "This Claude Code card shows data from vps. Claude Code has no valid sign-in on vps, so the limits there aren't updating. Sign in on vps — nothing to do on this Mac.")
+        s1 = openTerminal
+        s2 = "2. " + claudeLink + " " + verifySignIn
+        s3 = t("3. Если вход не выполнен или указан другой аккаунт, повторите шаги 1–2 с нужным аккаунтом.",
+               "3. If you are signed out or the status shows a different account, repeat steps 1–2 with the right account.")
         cmd1 = "claude auth login"; cmd2 = "claude auth status"
     case .claudeRenewal:
-        intro = t("Данные карточки Claude Code приходят с машины vps. Срок входа Claude Code на vps истёк, а продлить его может только сам CLI при запуске. На этом Mac ничего делать не нужно.",
-                  "This Claude Code card shows data from vps. The Claude Code sign-in on vps has expired, and only the CLI itself can renew it when it starts. Nothing to do on this Mac.")
+        s1 = t("1. Откройте терминал на \(machine) (например, по ssh) и запустите Claude Code — он сам продлит вход. Затем выйдите командой /exit:",
+               "1. Open a terminal on \(machine) (for example, over ssh) and start Claude Code — it renews the sign-in itself. Then quit with /exit:")
+        s2 = t("2. Если Claude Code попросит войти заново, выполните:", "2. If Claude Code asks you to sign in again, run:")
+        s3 = "3. " + claudeLink
         cmd1 = "claude"; cmd2 = "claude auth login"
     case .codexLogin:
-        intro = t("Данные карточки Codex приходят с машины vps. На vps нет действующего входа Codex, поэтому лимиты там не обновляются. Войти нужно на vps — на этом Mac ничего делать не нужно.",
-                  "This Codex card shows data from vps. Codex has no valid sign-in on vps, so the limits there aren't updating. Sign in on vps — nothing to do on this Mac.")
+        s1 = openTerminal
+        s2 = "2. " + codexLink + " " + verifySignIn
+        s3 = "3. " + deviceCodeHelp
         cmd1 = "codex login --device-auth"; cmd2 = "codex login status"
+    case .codexRenewal:
+        s1 = t("1. Запустите Codex в терминале на \(machine) (например, по ssh). Если сессия открылась, введите /status и дождитесь результата. При проверке лимитов Codex попробует продлить вход. Затем выйдите командой /exit:",
+               "1. Start Codex in a terminal on \(machine) (for example, over ssh). If the session opens, enter /status and wait for the result. Codex will try to renew the sign-in when it checks your limits. Then quit with /exit:")
+        s2 = t("2. Если Codex попросит войти заново или сообщит об ошибке входа, закройте его и выполните в терминале:",
+               "2. If Codex asks you to sign in again or reports a sign-in error, quit Codex and run this in the terminal:")
+        s3 = "3. " + codexLink + " " + deviceCodeHelp
+        cmd1 = "codex"; cmd2 = "codex login --device-auth"
     }
-    if variant == .claudeRenewal {
-        s1 = t("1. Откройте терминал на vps (например, по ssh) и запустите Claude Code — он сам продлит вход. Затем выйдите командой /exit:",
-               "1. Open a terminal on vps (for example, over ssh) and start Claude Code — it renews the sign-in itself. Then quit with /exit:")
-        s2 = t("2. Если Claude Code попросит войти заново, выполните:", "2. If Claude Code asks you to sign in again, run:")
-    } else {
-        s1 = t("1. Откройте терминал на vps (например, по ssh) и выполните:", "1. Open a terminal on vps (for example, over ssh) and run:")
-        s2 = t("2. Проверьте вход там же:", "2. Check the sign-in there:")
-    }
-    if variant == .codexLogin {
-        s3 = t("3. Команда входа покажет ссылку и код. Откройте ссылку в браузере на любом компьютере, войдите в нужный аккаунт ChatGPT и введите код.",
-               "3. The sign-in command shows a link and a code. Open the link in a browser on any computer, sign in to the right ChatGPT account and enter the code.")
-        note = t("Вход в браузере или в приложении на этом Mac карточку не починит: лимиты публикует Codex CLI на vps.",
-                 "Signing in through a browser or an app on this Mac won't fix this card: vps publishes the limits from its Codex CLI.")
-    } else {
-        s3 = t("3. Команда входа покажет ссылку. Откройте её в браузере на любом компьютере, войдите в нужный аккаунт Claude и, если попросит, вставьте код в терминал на vps.",
-               "3. The sign-in command shows a link. Open it in a browser on any computer, sign in to the right Claude account and, if asked, paste the code into the terminal on vps.")
-        note = t("Вход в браузере или в приложении на этом Mac карточку не починит: лимиты публикует Claude Code CLI на vps.",
-                 "Signing in through a browser or an app on this Mac won't fix this card: vps publishes the limits from its Claude Code CLI.")
-    }
-    return ClaudeFixCopy(title: t("Вход на vps", "Sign in on vps"), intro: intro,
+    return ClaudeFixCopy(title: t("Вход на \(machine)", "Sign in on \(machine)"), intro: intro,
         s1: s1, cmd1: cmd1, s2: s2, cmd2: cmd2, s3: s3,
-        s4: t("4. Карточка обновится сама после следующего опроса на vps.",
-              "4. The card updates by itself after the next poll on vps."),
-        note: note, copy: t("Скопировать", "Copy"), copied: t("Скопировано", "Copied"), showsRefresh: false)
+        s4: t("4. Карточка обновится сама после следующего опроса на \(machine).",
+              "4. The card updates by itself after the next poll on \(machine)."),
+        note: t("Вход в браузере или в приложении на этом Mac карточку не починит: лимиты публикует \(product) CLI на \(machine).",
+                "Signing in through a browser or an app on this Mac won't fix this card: \(machine) publishes the limits from its \(product) CLI."),
+        copy: t("Скопировать", "Copy"), copied: t("Скопировано", "Copied"), showsRefresh: false)
 }
 
 private func k344ExpectedLocalCopy(expired: Bool, language: String) -> ClaudeFixCopy {
@@ -1248,14 +1262,13 @@ private func k344ExpectedLocalCopy(expired: Bool, language: String) -> ClaudeFix
         copy: copy, copied: copied, showsRefresh: true)
 }
 
-private func k344CopyDifferences(_ actual: ClaudeFixCopy, _ expected: ClaudeFixCopy, machine: String = "vps") -> [String] {
+private func k344CopyDifferences(_ actual: ClaudeFixCopy, _ expected: ClaudeFixCopy) -> [String] {
     let fields: [(String, KeyPath<ClaudeFixCopy, String>)] = [
         ("title", \.title), ("intro", \.intro), ("s1", \.s1), ("s2", \.s2), ("s3", \.s3), ("s4", \.s4),
         ("note", \.note), ("cmd1", \.cmd1), ("cmd2", \.cmd2), ("copy", \.copy), ("copied", \.copied)
     ]
     var changed = fields.compactMap { name, key -> String? in
-        let value = expected[keyPath: key].replacingOccurrences(of: "vps", with: machine)
-        return actual[keyPath: key].utf8.elementsEqual(value.utf8) ? nil : name
+        actual[keyPath: key].utf8.elementsEqual(expected[keyPath: key].utf8) ? nil : name
     }
     if actual.showsRefresh != expected.showsRefresh { changed.append("showsRefresh") }
     return changed
@@ -1319,15 +1332,24 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
         (.claudeLogin, "claude", "signed_out", "cli_refresh_pending"),
         (.claudeRenewal, "claude", "expired", "cli_refresh_pending"),
         (.codexLogin, "codex", "expired", "signin_required"),
-        (.codexLogin, "codex", "expired", "cli_refresh_pending"),
+        (.codexRenewal, "codex", "expired", "cli_refresh_pending"),
         (.codexLogin, "codex", "signed_out", nil),
-        (.codexLogin, "codex", "expired", "fixture-unknown")
+        (.codexLogin, "codex", "expired", "fixture-unknown"),
+        (.codexLogin, "codex", "expired", nil),
+        (.codexLogin, "codex", "signed_out", "cli_refresh_pending")
     ]
     let languages = ["ru", "en"], localCases: [(String, AuthState)] = [("loggedOut", .loggedOut), ("expired", .expired)]
     let hostileMachine = "vps;\n$(fixture)-0123456789"
     let safeMachine = "vps;$(fixture)-0"
     var preferences = saved
     preferences["advHistExpanded"] = false
+    let wrongCodexRoutes = copyInputs.filter { $0.product == "codex" }.compactMap { input -> String? in
+        let actual = remoteSignInStrings(product: input.product, machine: "vps", status: input.status, expiredReason: input.reason)
+        let expected = k344ExpectedRemoteCopy(input.variant, language: "en")
+        return actual.cmd1 == expected.cmd1 && actual.cmd2 == expected.cmd2 ? nil : "\(input.status)/\(input.reason ?? "nil")"
+    }
+    check(wrongCodexRoutes.isEmpty,
+          "K344-17 Codex command pairs by status and reason" + (wrongCodexRoutes.isEmpty ? "" : " (wrong: " + wrongCodexRoutes.joined(separator: ", ") + ")"))
     for language in languages {
         preferences["lang"] = language
         defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
@@ -1347,19 +1369,53 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
                       "K344-02 \(language)/\(product)/\(state): foreign usage hit")
             }
         }
+        let isEnglish = language == "en"
+        let linkHint = isEnglish ? "The sign-in command shows a link" : "Команда входа покажет ссылку"
+        let codeHint = isEnglish ? "code" : "код"
+        let verifyHint = isEnglish ? "When the sign-in command reports success, check the sign-in in the same terminal:"
+            : "Когда команда входа сообщит об успехе, проверьте вход в том же терминале:"
+        let deviceCodeHint = isEnglish ? "device code login" : "вход по коду устройства"
+        let enableDeviceCode = isEnglish ? "If device code login is disabled, enable it"
+            : "Если вход по коду устройства отключён, включите его"
+        let retiredIntro = isEnglish ? "card shows data from" : "данные карточки"
+        let statusCommands = ["claude auth status", "codex login status", "/status"]
+        let introMachine = "review-host"
+        let introPrefix = isEnglish ? "The machine \(introMachine) reported" : "Машина \(introMachine) сообщила"
+        for variant in K344CopyVariant.allCases {
+            let input = copyInputs.first { $0.variant == variant }!
+            let hostileCopy = remoteSignInStrings(product: input.product, machine: hostileMachine,
+                status: input.status, expiredReason: input.reason)
+            let expected = k344ExpectedRemoteCopy(variant, language: language)
+            let label = "\(language)/\(variant.rawValue)"
+            check(hostileCopy.cmd1.utf8.elementsEqual(expected.cmd1.utf8) && hostileCopy.cmd2.utf8.elementsEqual(expected.cmd2.utf8),
+                  "K344-09 \(label): hostile machine does not change either command")
+            let actual = remoteSignInStrings(product: input.product, machine: introMachine,
+                status: input.status, expiredReason: input.reason)
+            if variant == .claudeLogin || variant == .codexLogin {
+                let linkBeforeStatus: Bool
+                if let link = actual.s2.range(of: linkHint), let code = actual.s2.range(of: codeHint),
+                   let verify = actual.s2.range(of: verifyHint) {
+                    linkBeforeStatus = link.upperBound <= code.lowerBound && code.upperBound <= verify.lowerBound
+                } else {
+                    linkBeforeStatus = false
+                }
+                let prose = [actual.s1, actual.s2, actual.s3]
+                check(linkBeforeStatus && actual.s2.hasSuffix(verifyHint)
+                      && !actual.s1.contains(linkHint) && !actual.s3.contains(linkHint)
+                      && prose.allSatisfy { step in statusCommands.allSatisfy { !step.contains($0) } },
+                      "K344-18 \(label): step 2 explains the link and code before the status check")
+            }
+            let deviceCodeIsCorrect = input.product == "codex" ? actual.s3.contains(enableDeviceCode)
+                : !actual.s3.lowercased().contains(deviceCodeHint)
+            check(deviceCodeIsCorrect, "K344-19 \(label): step 3 gives device code help only for Codex")
+            check(actual.intro.hasPrefix(introPrefix) && !actual.intro.lowercased().contains(retiredIntro),
+                  "K344-20 \(label): introduction names the reporting machine and omits the old card-data wording")
+        }
         for input in copyInputs {
             let actual = remoteSignInStrings(product: input.product, machine: "vps", status: input.status, expiredReason: input.reason)
             k344CheckCopy(actual, k344ExpectedRemoteCopy(input.variant, language: language),
                           label: "K344-08 \(language)/\(input.variant.rawValue)/\(input.status)/\(input.reason ?? "nil"): exact remote copy",
                           check: check)
-        }
-        for variant in K344CopyVariant.allCases {
-            let input = copyInputs.first { $0.variant == variant }!
-            let actual = remoteSignInStrings(product: input.product, machine: hostileMachine,
-                status: input.status, expiredReason: input.reason)
-            let expected = k344ExpectedRemoteCopy(variant, language: language)
-            check(actual.cmd1.utf8.elementsEqual(expected.cmd1.utf8) && actual.cmd2.utf8.elementsEqual(expected.cmd2.utf8),
-                  "K344-09 \(language)/\(variant.rawValue): hostile machine does not change either command")
         }
         let hostile = AccountView(product: "claude", label: nil, historyKey: "fixture:hostile", caption: "Fixture",
             data: LimitData(source: RemoteSource(machineId: "k344-fixture-machine", machineName: "other-host",
@@ -1368,10 +1424,10 @@ private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
         let status = language == "en" ? "Renew sign-in on \(safeMachine)" : "Обновите вход на \(safeMachine)"
         let machine = remoteStatusMachine(hostile)
         let walkthrough = remoteSignInStrings(product: "claude", machine: machine, status: "expired", expiredReason: nil)
-        let wantWalkthrough = k344ExpectedRemoteCopy(.claudeLogin, language: language)
+        let wantWalkthrough = k344ExpectedRemoteCopy(.claudeLogin, language: language, machine: safeMachine)
         check(machine == safeMachine && machine.unicodeScalars.count == 16
               && presentation(hostile).statusLine == status
-              && k344CopyDifferences(walkthrough, wantWalkthrough, machine: safeMachine).isEmpty,
+              && k344CopyDifferences(walkthrough, wantWalkthrough).isEmpty,
               "K344-10 \(language): card status and walkthrough use the same sanitized 16-scalar status machine")
         for (name, auth) in localCases {
             let expired = auth == .expired

@@ -8824,8 +8824,9 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
     let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
     let savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW, savedSync = SYNC_PREVIEW
     let policy = NSApp.activationPolicy()
+    let language = "en"
     var preferences = saved
-    preferences["lang"] = "en"; preferences["advanced"] = false
+    preferences["lang"] = language; preferences["advanced"] = false
     preferences["hiddenAccounts"] = [String]()
     defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
     _ = NSApp.setActivationPolicy(.accessory)
@@ -8864,14 +8865,9 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
     signedOut.data.source?.expiredReason = nil
 
     let claudeID = "remotesignin:claude:fixture:foreign"
-    let claudeCopy = remoteSignInStrings(product: "claude", machine: "vps;$(fixture)-0",
-        status: "expired", expiredReason: "cli_refresh_pending")
-    let codexCopy = remoteSignInStrings(product: "codex", machine: "vps",
-        status: "expired", expiredReason: "cli_refresh_pending")
-    let expiredLoginCopy = remoteSignInStrings(product: "claude", machine: "vps",
-        status: "expired", expiredReason: "signin_required")
-    let signedOutCopy = remoteSignInStrings(product: "claude", machine: "vps",
-        status: "signed_out", expiredReason: nil)
+    let claudeRenewal = k344ExpectedRemoteCopy(.claudeRenewal, language: language, machine: "vps;$(fixture)-0")
+    let codexRenewal = k344ExpectedRemoteCopy(.codexRenewal, language: language)
+    let claudeLoginCopy = k344ExpectedRemoteCopy(.claudeLogin, language: language)
     enum ClickTarget {
         case footer(id: String, firstCommand: String, secondCommand: String)
         case staleHit(String)
@@ -8881,16 +8877,16 @@ private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
     let cases: [(name: String, target: ClickTarget, views: [AccountView], mode: PanelMode)] = [
         ("01 Claude expired / cli_refresh_pending (sanitized status machine)",
          .footer(id: "quotafeedback:claude:fixture:foreign", firstCommand: "claude", secondCommand: "claude auth login"),
-         [codex, otherClaude, claude], .remoteSignIn(claudeCopy)),
+         [codex, otherClaude, claude], .remoteSignIn(claudeRenewal)),
         ("02 Codex expired / cli_refresh_pending",
-         .footer(id: "quotafeedback:codex", firstCommand: "codex login --device-auth", secondCommand: "codex login status"),
-         [claude, codex], .remoteSignIn(codexCopy)),
+         .footer(id: "quotafeedback:codex", firstCommand: "codex", secondCommand: "codex login --device-auth"),
+         [claude, codex], .remoteSignIn(codexRenewal)),
         ("03 missing history key", .staleHit(claudeID), [otherClaude], .main),
         ("04 missing product", .staleHit(claudeID), [codex], .main),
         ("05 now-local account", .staleHit(claudeID), [local], .main),
         ("06 now-offline account", .staleHit(claudeID), [offline], .main),
-        ("07 Claude expired / signin_required", claudeLogin, [expiredLogin], .remoteSignIn(expiredLoginCopy)),
-        ("08 Claude signed_out", claudeLogin, [signedOut], .remoteSignIn(signedOutCopy))
+        ("07 Claude expired / signin_required", claudeLogin, [expiredLogin], .remoteSignIn(claudeLoginCopy)),
+        ("08 Claude signed_out", claudeLogin, [signedOut], .remoteSignIn(claudeLoginCopy))
     ]
     let controller = PanelController()
     let window = controller.panel, view = controller.view

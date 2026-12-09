@@ -994,6 +994,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             ("k344-signin-claude-A-ru.png", "ru", "claude", "vps", "signin_required", nil),
             ("k344-signin-claude-B-ru.png", "ru", "claude", "vps", "cli_refresh_pending", nil),
             ("k344-signin-codex-A-en.png", "en", "codex", "alse-thinkpad", "signin_required", nil),
+            ("k344-signin-codex-B-ru.png", "ru", "codex", "vps", "cli_refresh_pending", nil),
             ("k344-signin-claude-A-ru-copied.png", "ru", "claude", "vps", "signin_required", "claude auth login")
         ]
         for preview in walkthroughs {
