@@ -11,7 +11,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `b726735e7840a2e3171788003b79158835a91828062620f3eff4f856326e86b8`
 
 <!--EN-->
 **Clicking a card from another machine that needs sign-in opens “Sign in on &lt;machine&gt;” in the panel**, with commands for that machine’s terminal and Copy buttons. The screen distinguishes a new sign-in from an expired sign-in that Claude Code or Codex will renew when it starts. For Codex, it explains where to enable device code login if it is disabled. The card updates automatically after the next poll on that machine; this screen has no Refresh button.
@@ -24,4 +24,4 @@ DMG SHA-256: `<SHA>`
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `b726735e7840a2e3171788003b79158835a91828062620f3eff4f856326e86b8`
