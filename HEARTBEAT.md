@@ -1,6 +1,14 @@
 # HEARTBEAT — claude-codex-limits
 
-> Живой статус проекта. Читается на старте каждой сессии Юрки. Обновлён: 2026-11-30.
+> Живой статус проекта. Читается на старте каждой сессии Юрки. Обновлён: 2026-12-09.
+
+## 🐞 2026-12-09 ~04:30 UTC · дефект 3.4.3: «нужен вход на vps» по щелчку открывает claude.ai в браузере Mac → 3.4.4 (в работе)
+
+- **Симптом (владелец):** карточка Claude с данными VPS «Обновите вход на vps»; щелчок по надписи открывает браузер на Mac. Нужно: инструкция, как войти на VPS. Урок — `.patches/029`.
+- **Причина (код):** строка статуса — пассивный хит `quotafeedback:`, щелчок падает на хит карточки; у чужой карточки он всегда `open:<страница лимитов>` (`RemoteCardPresentation.cardHit`, Simple ~5819, Advanced ~6597).
+- **Живое состояние VPS:** `claude auth status` → `loggedIn: false`; издатель публикует `expired / signin_required`, последний удачный опрос Claude 08.12 19:20 UTC, дальше `poll_skipped token_policy`. Владельцу даны команды `claude auth login` / `claude auth status` на VPS (вход — только он).
+- **Код** `122c7e2` (Sol 6.2): `cardHit = remotesignin:<product>:<historyKey>` для чужого `.signInRequired`; Simple/Advanced берут id из `cardHit`; `mouseDown` → `showRemoteSignIn` → `PanelMode.remoteSignIn(ClaudeFixCopy)` (проверяет, что вид всё ещё чужой и в `.signInRequired`); текст `remoteSignInStrings` (вариант A — `claude auth login`/`claude auth status`, Codex — `codex login --device-auth`/`codex login status`; вариант B — Claude `cli_refresh_pending`: `claude`, затем `claude auth login`), без кнопки «Обновить»; команды — константы, имя машины только в тексте. C3-01 — ожидание `cardHit` обновлено. Текст экрана показан владельцу 09.12; правки, если будут, — до сборки.
+- **Дальше:** tester Sol 6.2 (K344 в C5 + AppKit-щелчок, поломки разбором — Swift на VPS нет) → ревью Astra → сборка владельца (19) → выпуск по «да».
 
 ## 🔁 Точка возобновления · 2026-11-30 ~07:10 UTC · ✅ ВЫПУЩЕНО: macOS 3.4.3 (Latest)
 
