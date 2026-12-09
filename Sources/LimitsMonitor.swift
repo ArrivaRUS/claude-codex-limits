@@ -5055,34 +5055,54 @@ func claudeFixStrings(expired: Bool = false) -> ClaudeFixCopy {
 func remoteSignInStrings(product: String, machine: String, status: String?, expiredReason: String?) -> ClaudeFixCopy {
     let isClaude = product == "claude"
     let name = isClaude ? "Claude Code" : "Codex"
-    let renewsOnStart = isClaude && status == "expired" && expiredReason == "cli_refresh_pending"
-    let intro = renewsOnStart
-        ? tr("Данные карточки \(name) приходят с машины \(machine). Срок входа \(name) на \(machine) истёк, а продлить его может только сам CLI при запуске. На этом Mac ничего делать не нужно.",
-             "This \(name) card shows data from \(machine). The \(name) sign-in on \(machine) has expired, and only the CLI itself can renew it when it starts. Nothing to do on this Mac.")
-        : tr("Данные карточки \(name) приходят с машины \(machine). На \(machine) нет действующего входа \(name), поэтому лимиты там не обновляются. Войти нужно на \(machine) — на этом Mac ничего делать не нужно.",
-             "This \(name) card shows data from \(machine). \(name) has no valid sign-in on \(machine), so the limits there aren't updating. Sign in on \(machine) — nothing to do on this Mac.")
-    let s1 = renewsOnStart
-        ? tr("1. Откройте терминал на \(machine) (например, по ssh) и запустите Claude Code — он сам продлит вход. Затем выйдите командой /exit:",
-             "1. Open a terminal on \(machine) (for example, over ssh) and start Claude Code — it renews the sign-in itself. Then quit with /exit:")
-        : tr("1. Откройте терминал на \(machine) (например, по ssh) и выполните:",
-             "1. Open a terminal on \(machine) (for example, over ssh) and run:")
-    let s2 = renewsOnStart
-        ? tr("2. Если Claude Code попросит войти заново, выполните:", "2. If Claude Code asks you to sign in again, run:")
-        : tr("2. Проверьте вход там же:", "2. Check the sign-in there:")
-    let s3 = isClaude
-        ? tr("3. Команда входа покажет ссылку. Откройте её в браузере на любом компьютере, войдите в нужный аккаунт Claude и, если попросит, вставьте код в терминал на \(machine).",
-             "3. The sign-in command shows a link. Open it in a browser on any computer, sign in to the right Claude account and, if asked, paste the code into the terminal on \(machine).")
-        : tr("3. Команда входа покажет ссылку и код. Откройте ссылку в браузере на любом компьютере, войдите в нужный аккаунт ChatGPT и введите код.",
-             "3. The sign-in command shows a link and a code. Open the link in a browser on any computer, sign in to the right ChatGPT account and enter the code.")
+    let canRenew = status == "expired" && expiredReason == "cli_refresh_pending"
+    let intro = canRenew
+        ? tr("Машина \(machine) сообщила, что срок входа в \(name) истёк. \(name) может продлить вход на этой машине. На этом Mac ничего делать не нужно.",
+             "The machine \(machine) reported that the \(name) sign-in has expired. \(name) can renew the sign-in on that machine. Nothing to do on this Mac.")
+        : tr("Машина \(machine) сообщила о проблеме со входом в \(name). Войдите на \(machine). На этом Mac ничего делать не нужно.",
+             "The machine \(machine) reported a \(name) sign-in problem. Sign in on \(machine). Nothing to do on this Mac.")
+    let signInLink = isClaude
+        ? tr("Команда входа покажет ссылку. Откройте её в браузере на любом компьютере и войдите в нужный аккаунт Claude. Если появится запрос кода, вставьте код в терминал на \(machine).",
+             "The sign-in command shows a link. Open it in a browser on any computer and sign in to the right Claude account. If prompted for a code, paste it into the terminal on \(machine).")
+        : tr("Команда входа покажет ссылку и код. Откройте ссылку в браузере на любом компьютере. Войдите в нужный аккаунт ChatGPT и введите код.",
+             "The sign-in command shows a link and a code. Open the link in a browser on any computer. Sign in to the right ChatGPT account and enter the code.")
+    let s1: String
+    let s2: String
+    if canRenew && isClaude {
+        s1 = tr("1. Откройте терминал на \(machine) (например, по ssh) и запустите Claude Code — он сам продлит вход. Затем выйдите командой /exit:",
+                "1. Open a terminal on \(machine) (for example, over ssh) and start Claude Code — it renews the sign-in itself. Then quit with /exit:")
+        s2 = tr("2. Если Claude Code попросит войти заново, выполните:", "2. If Claude Code asks you to sign in again, run:")
+    } else if canRenew {
+        s1 = tr("1. Запустите Codex в терминале на \(machine) (например, по ssh). Если сессия открылась, введите /status и дождитесь результата. При проверке лимитов Codex попробует продлить вход. Затем выйдите командой /exit:",
+                "1. Start Codex in a terminal on \(machine) (for example, over ssh). If the session opens, enter /status and wait for the result. Codex will try to renew the sign-in when it checks your limits. Then quit with /exit:")
+        s2 = tr("2. Если Codex попросит войти заново или сообщит об ошибке входа, закройте его и выполните в терминале:",
+                "2. If Codex asks you to sign in again or reports a sign-in error, quit Codex and run this in the terminal:")
+    } else {
+        s1 = tr("1. Откройте терминал на \(machine) (например, по ssh) и выполните:",
+                "1. Open a terminal on \(machine) (for example, over ssh) and run:")
+        s2 = tr("2. \(signInLink) Когда команда входа сообщит об успехе, проверьте вход в том же терминале:",
+                "2. \(signInLink) When the sign-in command reports success, check the sign-in in the same terminal:")
+    }
+    let s3: String
+    if isClaude {
+        s3 = canRenew ? "3. " + signInLink
+            : tr("3. Если вход не выполнен или указан другой аккаунт, повторите шаги 1–2 с нужным аккаунтом.",
+                 "3. If you are signed out or the status shows a different account, repeat steps 1–2 with the right account.")
+    } else {
+        let deviceCodeHelp = tr("Если вход по коду устройства отключён, включите его в настройках безопасности личного аккаунта ChatGPT. Для рабочего аккаунта попросите администратора включить его в разрешениях рабочего пространства. После включения повторите команду входа.",
+                                "If device code login is disabled, enable it in your personal ChatGPT account's security settings. For a work account, ask an admin to enable it in workspace permissions. After it is enabled, run the sign-in command again.")
+        s3 = "3. " + (canRenew ? signInLink + " " : "") + deviceCodeHelp
+    }
+    let startCommand = isClaude ? "claude" : "codex"
     let loginCommand = isClaude ? "claude auth login" : "codex login --device-auth"
     let statusCommand = isClaude ? "claude auth status" : "codex login status"
     return ClaudeFixCopy(
         title: tr("Вход на \(machine)", "Sign in on \(machine)"),
         intro: intro,
         s1: s1,
-        cmd1: renewsOnStart ? "claude" : loginCommand,
+        cmd1: canRenew ? startCommand : loginCommand,
         s2: s2,
-        cmd2: renewsOnStart ? loginCommand : statusCommand,
+        cmd2: canRenew ? loginCommand : statusCommand,
         s3: s3,
         s4: tr("4. Карточка обновится сама после следующего опроса на \(machine).",
                "4. The card updates by itself after the next poll on \(machine)."),
