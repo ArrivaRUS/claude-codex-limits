@@ -765,6 +765,33 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
         defaults.set(savedProductPrice, forKey: "productSubscriptionUSD")
         defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
     }
+    // These pictures are for visual review and have their own output directory.
+    let k344Directory = previewDir.deletingLastPathComponent()
+        .appendingPathComponent("ccl-k344-previews", isDirectory: true)
+    let k344DirectoryReady: Bool
+    do {
+        try FileManager.default.createDirectory(at: k344Directory, withIntermediateDirectories: true)
+        k344DirectoryReady = true
+    } catch {
+        k344DirectoryReady = false
+    }
+    func k344Bitmap(height: CGFloat) -> CGContext? {
+        guard height.isFinite, height > 0, let ctx = bitmapContext(720, Int(ceil(height * 2))) else { return nil }
+        ctx.scaleBy(x: 2, y: 2)
+        return ctx
+    }
+    func saveK344PNG(_ ctx: CGContext?, name: String) {
+        let ok: Bool
+        if k344DirectoryReady, let image = ctx?.makeImage(),
+           let destination = CGImageDestinationCreateWithURL(k344Directory.appendingPathComponent(name) as CFURL,
+               "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, image, nil)
+            ok = CGImageDestinationFinalize(destination)
+        } else {
+            ok = false
+        }
+        check(ok, "K344-PNG " + name)
+    }
     let now = c3PreviewDate("2026-11-01T09:34:00Z"), zone = TimeZone(secondsFromGMT: 3 * 3600)!
     var calendar = Calendar(identifier: .gregorian); calendar.timeZone = zone
     func fixture() -> [AccountView] {
@@ -958,6 +985,48 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             }
         }
     }
+    func renderK344SignInPreviews() {
+        AppKitSelfTestWatchdog.shared.begin("K344 sign-in previews")
+        let beforeArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(beforeArguments, forName: UserDefaults.argumentDomain) }
+        var arguments = beforeArguments
+        let walkthroughs: [(name: String, language: String, product: String, machine: String, reason: String, copiedCmd: String?)] = [
+            ("k344-signin-claude-A-ru.png", "ru", "claude", "vps", "signin_required", nil),
+            ("k344-signin-claude-B-ru.png", "ru", "claude", "vps", "cli_refresh_pending", nil),
+            ("k344-signin-codex-A-en.png", "en", "codex", "alse-thinkpad", "signin_required", nil),
+            ("k344-signin-claude-A-ru-copied.png", "ru", "claude", "vps", "signin_required", "claude auth login")
+        ]
+        for preview in walkthroughs {
+            arguments["lang"] = preview.language
+            defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+            let copy = remoteSignInStrings(product: preview.product, machine: preview.machine,
+                status: "expired", expiredReason: preview.reason)
+            let height = claudeFixHeight(copy)
+            let ctx = k344Bitmap(height: height)
+            if let ctx = ctx {
+                drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: height), copiedCmd: preview.copiedCmd, copy: copy)
+            }
+            saveK344PNG(ctx, name: preview.name)
+        }
+
+        arguments["lang"] = "ru"; arguments["advanced"] = false
+        arguments["monitor_claude"] = true; arguments["monitor_codex"] = false
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        var claude = c3PreviewView(state: .signInRequired, status: "expired", machines: ["vps"])
+        claude.data.source?.expiredReason = "signin_required"
+        let frame = RemoteAccountFrame(now: C3_PREVIEW_NOW, sync: ReaderSyncState(phase: .on, lastReadOkAt: C3_PREVIEW_NOW),
+            allViews: [claude], visibleViews: [claude], displayedViews: [claude])
+        withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) {
+            let empty = LimitData(present: false)
+            let height = panelMainHeight(empty, empty)
+            let ctx = k344Bitmap(height: height)
+            if let ctx = ctx {
+                _ = drawPanel(ctx, size: CGSize(width: PANEL_W, height: height), claude: empty, codex: empty,
+                    interval: 1800, updated: nil)
+            }
+            saveK344PNG(ctx, name: "k344-simple-signin-card-ru.png")
+        }
+    }
     func k344PriceButtons(_ views: [AccountView], language: String) {
         AppKitSelfTestWatchdog.shared.begin("K344 price buttons " + language)
         let beforeArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
@@ -988,11 +1057,14 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
         withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) {
             let about = AboutState(), empty = LimitData(present: false)
             let height = settingsTotalHeight(about)
-            guard let ctx = bitmapContext(Int(PANEL_W), Int(ceil(height))) else {
+            let previewName = "k344-settings-prices-\(language).png"
+            guard let ctx = k344Bitmap(height: height) else {
+                saveK344PNG(nil, name: previewName)
                 check(false, "K344-P0 \(language): Settings bitmap allocation"); return
             }
             let size = CGSize(width: PANEL_W, height: height)
             let hits = drawSettings(ctx, size: size, about: about)
+            saveK344PNG(ctx, name: previewName)
             let priceHits = hits.filter { $0.id.hasPrefix("productsub:") }
             check(!priceHits.contains { $0.id.hasSuffix(":8") }, "K344-P1 \(language): no $8 price hit")
             // Anchor the subscription rows to the drawn Sounds card below the
@@ -1064,6 +1136,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
                   "K344-P3 \(language): actual History changes Codex from $200 to $500 immediately")
         }
     }
+    renderK344SignInPreviews()
     // P1: two saved account prices are exposed as one product price/settings row.
     for language in ["ru", "en"] {
         let views = fixture()
