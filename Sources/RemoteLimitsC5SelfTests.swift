@@ -1165,6 +1165,294 @@ private func k343ObservedExpiredCards(_ check: C5Check, publisherPath: String) {
     }
 }
 
+private enum K344CopyVariant: String, CaseIterable {
+    case claudeLogin = "Claude A", claudeRenewal = "Claude B", codexLogin = "Codex A"
+}
+
+private func k344ExpectedRemoteCopy(_ variant: K344CopyVariant, language: String) -> ClaudeFixCopy {
+    // Approved text for the fixture machine "vps". Keep the expected variant
+    // independent of the status/reason predicates in remoteSignInStrings.
+    func t(_ ru: String, _ en: String) -> String { language == "en" ? en : ru }
+    let intro: String, s1: String, s2: String, s3: String, note: String
+    let cmd1: String, cmd2: String
+    switch variant {
+    case .claudeLogin:
+        intro = t("Данные карточки Claude Code приходят с машины vps. На vps нет действующего входа Claude Code, поэтому лимиты там не обновляются. Войти нужно на vps — на этом Mac ничего делать не нужно.",
+                  "This Claude Code card shows data from vps. Claude Code has no valid sign-in on vps, so the limits there aren't updating. Sign in on vps — nothing to do on this Mac.")
+        cmd1 = "claude auth login"; cmd2 = "claude auth status"
+    case .claudeRenewal:
+        intro = t("Данные карточки Claude Code приходят с машины vps. Срок входа Claude Code на vps истёк, а продлить его может только сам CLI при запуске. На этом Mac ничего делать не нужно.",
+                  "This Claude Code card shows data from vps. The Claude Code sign-in on vps has expired, and only the CLI itself can renew it when it starts. Nothing to do on this Mac.")
+        cmd1 = "claude"; cmd2 = "claude auth login"
+    case .codexLogin:
+        intro = t("Данные карточки Codex приходят с машины vps. На vps нет действующего входа Codex, поэтому лимиты там не обновляются. Войти нужно на vps — на этом Mac ничего делать не нужно.",
+                  "This Codex card shows data from vps. Codex has no valid sign-in on vps, so the limits there aren't updating. Sign in on vps — nothing to do on this Mac.")
+        cmd1 = "codex login --device-auth"; cmd2 = "codex login status"
+    }
+    if variant == .claudeRenewal {
+        s1 = t("1. Откройте терминал на vps (например, по ssh) и запустите Claude Code — он сам продлит вход. Затем выйдите командой /exit:",
+               "1. Open a terminal on vps (for example, over ssh) and start Claude Code — it renews the sign-in itself. Then quit with /exit:")
+        s2 = t("2. Если Claude Code попросит войти заново, выполните:", "2. If Claude Code asks you to sign in again, run:")
+    } else {
+        s1 = t("1. Откройте терминал на vps (например, по ssh) и выполните:", "1. Open a terminal on vps (for example, over ssh) and run:")
+        s2 = t("2. Проверьте вход там же:", "2. Check the sign-in there:")
+    }
+    if variant == .codexLogin {
+        s3 = t("3. Команда входа покажет ссылку и код. Откройте ссылку в браузере на любом компьютере, войдите в нужный аккаунт ChatGPT и введите код.",
+               "3. The sign-in command shows a link and a code. Open the link in a browser on any computer, sign in to the right ChatGPT account and enter the code.")
+        note = t("Вход в браузере или в приложении на этом Mac карточку не починит: лимиты публикует Codex CLI на vps.",
+                 "Signing in through a browser or an app on this Mac won't fix this card: vps publishes the limits from its Codex CLI.")
+    } else {
+        s3 = t("3. Команда входа покажет ссылку. Откройте её в браузере на любом компьютере, войдите в нужный аккаунт Claude и, если попросит, вставьте код в терминал на vps.",
+               "3. The sign-in command shows a link. Open it in a browser on any computer, sign in to the right Claude account and, if asked, paste the code into the terminal on vps.")
+        note = t("Вход в браузере или в приложении на этом Mac карточку не починит: лимиты публикует Claude Code CLI на vps.",
+                 "Signing in through a browser or an app on this Mac won't fix this card: vps publishes the limits from its Claude Code CLI.")
+    }
+    return ClaudeFixCopy(title: t("Вход на vps", "Sign in on vps"), intro: intro,
+        s1: s1, cmd1: cmd1, s2: s2, cmd2: cmd2, s3: s3,
+        s4: t("4. Карточка обновится сама после следующего опроса на vps.",
+              "4. The card updates by itself after the next poll on vps."),
+        note: note, copy: t("Скопировать", "Copy"), copied: t("Скопировано", "Copied"), showsRefresh: false)
+}
+
+private func k344ExpectedLocalCopy(expired: Bool, language: String) -> ClaudeFixCopy {
+    func t(_ ru: String, _ en: String) -> String { language == "en" ? en : ru }
+    let s4 = t("4. Вернитесь сюда и нажмите «Обновить».", "4. Come back here and tap “Refresh”.")
+    let copy = t("Скопировать", "Copy"), copied = t("Скопировано", "Copied")
+    if expired {
+        return ClaudeFixCopy(title: t("Вход устарел", "Sign-in expired"),
+            intro: t("Токен входа Claude Code CLI истёк, и обновить его больше нечем — такой токен живёт ограниченное время. Нужно войти заново, это займёт полминуты.",
+                     "The Claude Code CLI sign-in has expired and can no longer be refreshed — that token has a limited lifetime. Signing in again takes half a minute."),
+            s1: t("1. Запустите Claude Code в Терминале:", "1. Start Claude Code in Terminal:"), cmd1: "claude",
+            s2: t("2. Внутри выполните команду входа:", "2. Inside, run the sign-in command:"), cmd2: "/login",
+            s3: t("3. Войдите через браузер — Claude Code перезапишет токен.",
+                  "3. Sign in through the browser — Claude Code rewrites the token."),
+            s4: s4,
+            note: t("Работающая сессия в настольном приложении Claude монитору не поможет: у него свой вход, а читается именно токен Claude Code CLI. Пока вы не войдёте заново, монитор не запрашивает лимиты — старые цифры остаются на карточке как есть.",
+                    "An active session in the Claude desktop app won't help: it has its own sign-in, while the monitor reads the Claude Code CLI token. Until you sign in again the monitor stops asking for limits — the old numbers just stay on the card."),
+            copy: copy, copied: copied, showsRefresh: true)
+    }
+    return ClaudeFixCopy(title: t("Подключить Claude Code", "Connect Claude Code"),
+        intro: t("Монитор читает лимиты из входа Claude Code CLI — не из настольного приложения Claude.",
+                 "The monitor reads limits from the Claude Code CLI login — not the Claude desktop app."),
+        s1: t("1. Установите Claude Code CLI (если ещё не установлен):", "1. Install the Claude Code CLI (if you don’t have it yet):"),
+        cmd1: "curl -fsSL https://claude.ai/install.sh | bash",
+        s2: t("2. Если после установки команда claude не находится — добавьте её в PATH и откройте новое окно Терминала:",
+              "2. If claude isn’t found afterward, add it to your PATH and open a new Terminal window:"),
+        cmd2: "echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.zshrc",
+        s3: t("3. Запустите claude и войдите через браузер (или командой /login).",
+              "3. Run claude and sign in through the browser (or the /login command)."),
+        s4: s4,
+        note: t("Вход в настольное приложение Claude не подходит: нужен именно вход Claude Code CLI — он создаёт токен, который читает монитор.",
+                "Signing into the Claude desktop app won’t work — you need the Claude Code CLI login, which creates the token the monitor reads."),
+        copy: copy, copied: copied, showsRefresh: true)
+}
+
+private func k344CopyDifferences(_ actual: ClaudeFixCopy, _ expected: ClaudeFixCopy, machine: String = "vps") -> [String] {
+    let fields: [(String, KeyPath<ClaudeFixCopy, String>)] = [
+        ("title", \.title), ("intro", \.intro), ("s1", \.s1), ("s2", \.s2), ("s3", \.s3), ("s4", \.s4),
+        ("note", \.note), ("cmd1", \.cmd1), ("cmd2", \.cmd2), ("copy", \.copy), ("copied", \.copied)
+    ]
+    var changed = fields.compactMap { name, key -> String? in
+        let value = expected[keyPath: key].replacingOccurrences(of: "vps", with: machine)
+        return actual[keyPath: key].utf8.elementsEqual(value.utf8) ? nil : name
+    }
+    if actual.showsRefresh != expected.showsRefresh { changed.append("showsRefresh") }
+    return changed
+}
+
+private func k344CheckCopy(_ actual: ClaudeFixCopy, _ expected: ClaudeFixCopy, label: String, check: C5Check) {
+    let changed = k344CopyDifferences(actual, expected)
+    check(changed.isEmpty, label + (changed.isEmpty ? "" : " (different: " + changed.joined(separator: ", ") + ")"))
+}
+
+// Keep actual bitmap drawing after NSApplication initialization. The returned
+// block receives the AppKit tail's check so its render checks are counted there.
+private func k344RemoteSignIn(_ check: C5Check) -> (C5Check) -> Void {
+    guard let defaults = UserDefaults.standard as? MemorySelfTestDefaults else {
+        check(false, "K344-00 requires memory-only preferences")
+        return { _ in }
+    }
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    let zone = TimeZone(secondsFromGMT: 0)!, sync = ReaderSyncState(phase: .on, lastReadOkAt: C5_NOW)
+    let empty = LimitData(present: false)
+    let products = [
+        ("claude", "open:https://claude.ai/settings/usage"),
+        ("codex", "open:https://chatgpt.com/codex/cloud/settings/analytics#usage")
+    ]
+    let cardInputs: [(status: String, reason: String?)] = [
+        ("expired", "signin_required"), ("expired", "cli_refresh_pending"), ("signed_out", nil)
+    ]
+    let cardScenes = cardInputs.map { input -> (name: String, views: [AccountView], ids: [String: String]) in
+        var ids: [String: String] = [:]
+        var cache = SyncRemoteCache()
+        cache.accounts = products.map { product, _ in
+            let label = accountLabel(product: product, localId: "k344-offline-account", gistId: "k344-offline-fixture")!
+            ids[product] = "remotesignin:\(product):\(label)"
+            var account = RemoteAccount(product: product, label: label, status: input.status)
+            account.machineId = "k344-fixture-machine"; account.machineName = "vps"
+            account.attemptAt = C5_NOW; account.machineLastSeenAt = C5_NOW; account.expiredReason = input.reason
+            return account
+        }
+        let views = resolveAccounts(local: (empty, empty), localIds: [:], remote: cache, hidden: [], menu: [:], sync: sync, now: C5_NOW)
+        return (input.reason ?? input.status, views, ids)
+    }
+    let otherStates: [RemoteCardState] = [.fresh, .stale, .serviceWait, .offline, .syncStalled, .signedOut]
+    let copyInputs: [(variant: K344CopyVariant, product: String, status: String, reason: String?)] = [
+        (.claudeLogin, "claude", "expired", "signin_required"),
+        (.claudeLogin, "claude", "signed_out", nil),
+        (.claudeLogin, "claude", "expired", "fixture-unknown"),
+        (.claudeLogin, "claude", "expired", nil),
+        (.claudeLogin, "claude", "signed_out", "cli_refresh_pending"),
+        (.claudeRenewal, "claude", "expired", "cli_refresh_pending"),
+        (.codexLogin, "codex", "expired", "signin_required"),
+        (.codexLogin, "codex", "expired", "cli_refresh_pending"),
+        (.codexLogin, "codex", "signed_out", nil),
+        (.codexLogin, "codex", "expired", "fixture-unknown")
+    ]
+    let languages = ["ru", "en"], localCases: [(String, AuthState)] = [("loggedOut", .loggedOut), ("expired", .expired)]
+    let hostileMachine = "vps;\n$(fixture)-0123456789"
+    let safeMachine = "vps;$(fixture)-0"
+    var preferences = saved
+    preferences["advHistExpanded"] = false
+    for language in languages {
+        preferences["lang"] = language
+        defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+        func presentation(_ view: AccountView) -> RemoteCardPresentation {
+            remoteCardPresentation(view, sync: sync, language: language, narrow: true, now: C5_NOW, timeZone: zone)
+        }
+        for scene in cardScenes {
+            for (product, _) in products {
+                let view = scene.views.first { $0.product == product }
+                check(view.map { !$0.isLocal && $0.state == .signInRequired && presentation($0).cardHit == scene.ids[product] } == true,
+                      "K344-01 \(language)/\(product)/\(scene.name): resolved foreign sign-in hit")
+            }
+        }
+        for (product, url) in products {
+            for state in otherStates {
+                let view = AccountView(product: product, label: nil, historyKey: "fixture:other", caption: "Fixture",
+                    data: LimitData(), isLocal: false, tier: nil, usageDays: [:], machines: ["vps"], state: state)
+                check(presentation(view).cardHit == url, "K344-02 \(language)/\(product)/\(state): foreign usage hit")
+            }
+        }
+        for input in copyInputs {
+            let actual = remoteSignInStrings(product: input.product, machine: "vps", status: input.status, expiredReason: input.reason)
+            k344CheckCopy(actual, k344ExpectedRemoteCopy(input.variant, language: language),
+                          label: "K344-08 \(language)/\(input.variant.rawValue)/\(input.status)/\(input.reason ?? "nil"): exact remote copy",
+                          check: check)
+        }
+        for variant in K344CopyVariant.allCases {
+            let input = copyInputs.first { $0.variant == variant }!
+            let actual = remoteSignInStrings(product: input.product, machine: hostileMachine,
+                status: input.status, expiredReason: input.reason)
+            let expected = k344ExpectedRemoteCopy(variant, language: language)
+            check(actual.cmd1.utf8.elementsEqual(expected.cmd1.utf8) && actual.cmd2.utf8.elementsEqual(expected.cmd2.utf8),
+                  "K344-09 \(language)/\(variant.rawValue): hostile machine does not change either command")
+        }
+        let hostile = AccountView(product: "claude", label: nil, historyKey: "fixture:hostile", caption: "Fixture",
+            data: LimitData(source: RemoteSource(machineId: "k344-fixture-machine", machineName: "other-host",
+                status: "expired", statusMachineName: hostileMachine)),
+            isLocal: false, tier: nil, usageDays: [:], machines: ["other-host"], state: .signInRequired)
+        let status = language == "en" ? "Renew sign-in on \(safeMachine)" : "Обновите вход на \(safeMachine)"
+        let machine = remoteStatusMachine(hostile)
+        let walkthrough = remoteSignInStrings(product: "claude", machine: machine, status: "expired", expiredReason: nil)
+        let wantWalkthrough = k344ExpectedRemoteCopy(.claudeLogin, language: language)
+        check(machine == safeMachine && machine.unicodeScalars.count == 16
+              && presentation(hostile).statusLine == status
+              && k344CopyDifferences(walkthrough, wantWalkthrough, machine: safeMachine).isEmpty,
+              "K344-10 \(language): card status and walkthrough use the same sanitized 16-scalar status machine")
+        for (name, auth) in localCases {
+            let expired = auth == .expired
+            k344CheckCopy(claudeFixStrings(expired: expired), k344ExpectedLocalCopy(expired: expired, language: language),
+                          label: "K344-13 \(language)/\(name): exact existing Claude copy", check: check)
+        }
+    }
+
+    return { check in
+        let beforeRender = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        defer { defaults.setVolatileDomain(beforeRender, forName: UserDefaults.argumentDomain) }
+        var preferences = beforeRender
+        preferences["advHistExpanded"] = false
+        // Return the complete hit list and actual card bounds, in bitmap coordinates.
+        func render(_ views: [AccountView], advanced: Bool) -> (hits: [Hit], cards: [CGRect]) {
+            let frame = RemoteAccountFrame(now: C5_NOW, sync: sync, allViews: views, visibleViews: views, displayedViews: views)
+            return withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) {
+                let height = advanced ? advancedHeight(empty, empty) : panelMainHeight(empty, empty)
+                let size = CGSize(width: PANEL_W, height: height)
+                guard let ctx = bitmapContext(Int(PANEL_W), Int(ceil(height))) else { return ([], []) }
+                if advanced {
+                    var cards: [CGRect] = []
+                    let hits = drawAdvanced(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: nil) {
+                        if $0.id.hasPrefix("card:") { cards.append($0.rect) }
+                    }
+                    return (hits, cards)
+                }
+                let slots = remoteSimplePanelLayout(views: simpleCardViews(empty, empty), now: C5_NOW).cards
+                let hits = drawPanel(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: nil)
+                return (hits, slots.map { CGRect(x: $0.minX, y: height - $0.maxY, width: $0.width, height: $0.height) })
+            }
+        }
+        func fixHits(_ copy: ClaudeFixCopy, height: CGFloat) -> [String] {
+            guard let ctx = bitmapContext(Int(PANEL_W), Int(ceil(height))) else { return [] }
+            return drawClaudeFix(ctx, size: CGSize(width: PANEL_W, height: height), copiedCmd: nil, copy: copy).map { $0.id }
+        }
+        for language in languages {
+            AppKitSelfTestWatchdog.shared.begin("K344 bitmap checks " + language)
+            preferences["lang"] = language
+            defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+            for advanced in [false, true] {
+                let style = advanced ? "Advanced" : "Simple"
+                let cardCheck = advanced ? "K344-05" : "K344-03"
+                let footerCheck = advanced ? "K344-06" : "K344-04"
+                for scene in cardScenes {
+                    let drawn = render(scene.views, advanced: advanced)
+                    for (index, entry) in products.enumerated() {
+                        let (product, _) = entry
+                        let id = scene.ids[product] ?? ""
+                        let card = drawn.cards.indices.contains(index) ? drawn.cards[index] : nil
+                        let label = "\(language)/\(style)/\(product)/\(scene.name)"
+                        let wholeCard = drawn.hits.filter { $0.rect == card }.map { $0.id }
+                        check(wholeCard == [id] && drawn.hits.filter { $0.id == id }.count == 1,
+                              "\(cardCheck) \(label): whole-card hit")
+                        let footer = drawn.hits.first { $0.id == "quotafeedback:" + product }
+                        let selected = footer.flatMap {
+                            panelHit(at: CGPoint(x: $0.rect.midX, y: $0.rect.midY), hits: drawn.hits)?.id
+                        }
+                        check(selected == id, "\(footerCheck) \(label): center of the status footer chooses the card hit")
+                    }
+                }
+                for (name, auth) in localCases {
+                    let local = AccountView(product: "claude", label: nil, historyKey: "fixture:local", caption: "Local fixture",
+                        data: LimitData(auth: auth), isLocal: true, tier: nil, usageDays: [:], machines: ["mac"], state: .fresh)
+                    let drawn = render([local], advanced: advanced)
+                    check(drawn.cards.count == 1 && drawn.hits.filter { $0.id == "claudefix" }.map { $0.rect } == drawn.cards,
+                          "K344-07 \(language)/\(style)/\(name): local Claude keeps its whole-card recovery hit")
+                }
+            }
+            for variant in K344CopyVariant.allCases {
+                let input = copyInputs.first { $0.variant == variant }!
+                let actual = remoteSignInStrings(product: input.product, machine: "vps", status: input.status, expiredReason: input.reason)
+                let expected = k344ExpectedRemoteCopy(variant, language: language)
+                let height = claudeFixHeight(actual)
+                let hits = fixHits(actual, height: height)
+                check(hits.contains("back") && hits.contains("copy:" + expected.cmd1) && hits.contains("copy:" + expected.cmd2)
+                      && !hits.contains("fixrefresh") && !hits.contains { $0.hasPrefix("open:") },
+                      "K344-11 \(language)/\(variant.rawValue): remote walkthrough hits")
+                var withRefresh = actual
+                withRefresh.showsRefresh = true
+                check(claudeFixHeight(withRefresh) == height + CFIX_FOOTER,
+                      "K344-12 \(language)/\(variant.rawValue): removing Refresh saves exactly CFIX_FOOTER")
+            }
+            for (name, auth) in localCases {
+                let copy = claudeFixStrings(expired: auth == .expired)
+                check(copy.showsRefresh && fixHits(copy, height: claudeFixHeight(copy)).contains("fixrefresh"),
+                      "K344-14 \(language)/\(name): existing Claude walkthrough has Refresh")
+            }
+        }
+    }
+}
+
 // C5-21…23: owner decisions 2026-11-01. Production row/height/money models,
 // explicit language, clock and in-memory usage only; registered before AppKit.
 private func c5C521(_ check: C5Check) {
@@ -1413,7 +1701,7 @@ private func c5C524(_ check: C5Check) {
 // C5-25/26 require actual CoreText/AppKit rendering. Registered in the AppKit tail
 // through runRemoteLimitsC5AppKitTests, not approximated by Foundation geometry.
 
-func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) {
+func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String) -> Void) -> Void {
     c5C501(check); c5C501Sanitization(check); c5C502(check); c5C503(check)
     c5C504(check); c5C505(check); c5C506(check)
     c5C507(check); c5C508(check); c5C509(check); c5C510(check); c5C511(check)
@@ -1421,6 +1709,8 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) {
     c5C515(check); withoutActuallyEscaping(check) { c5C516($0) }; c5C517(check); c5C518(check)
     c5C519(check)
     c5C520(check); k343ExpiredCard(check)
+    let k344Render = k344RemoteSignIn(check)
     c5C521(check); c5C522(check); c5C523(check)
     c5C524(check)
+    return k344Render
 }

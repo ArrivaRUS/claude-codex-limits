@@ -8792,6 +8792,89 @@ func runCaptionEditorAppKitSelfTests(report: ((Bool, String) -> Void)? = nil) ->
     return failures
 }
 
+private func runRemoteSignInAppKitSelfTests(check: (Bool, String) -> Void) {
+    guard let defaults = UserDefaults.standard as? MemorySelfTestDefaults else {
+        check(false, "Remote sign-in AppKit requires memory-only preferences"); return
+    }
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    var preferences = saved
+    preferences["lang"] = "en"; preferences["advHistExpanded"] = false
+    defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+
+    let now = Date(timeIntervalSince1970: 1_793_462_400)
+    let zone = TimeZone(secondsFromGMT: 0)!
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    let source = RemoteSource(machineId: "fixture-machine", machineName: "snapshot-host",
+        status: "expired", lastSeenAt: now, statusMachineName: "vps;\n$(fixture)-0123456789",
+        expiredReason: "cli_refresh_pending")
+    let claude = AccountView(product: "claude", label: nil, historyKey: "fixture:foreign", caption: "Fixture",
+        data: LimitData(source: source), isLocal: false, tier: nil, usageDays: [:],
+        machines: ["snapshot-host"], state: .signInRequired)
+    var codex = claude
+    codex.product = "codex"
+    codex.data.source?.statusMachineName = "vps"
+    var otherClaude = claude
+    otherClaude.historyKey = "fixture:other"
+    otherClaude.data.source?.statusMachineName = "other-host"
+    var local = claude
+    local.isLocal = true
+    var offline = claude
+    offline.state = .offline
+    offline.data.source?.lastSeenAt = now.addingTimeInterval(-3600)
+
+    let claudeID = "remotesignin:claude:fixture:foreign"
+    let codexID = "remotesignin:codex:fixture:foreign"
+    let claudeCopy = remoteSignInStrings(product: "claude", machine: "vps;$(fixture)-0",
+        status: "expired", expiredReason: "cli_refresh_pending")
+    let codexCopy = remoteSignInStrings(product: "codex", machine: "vps",
+        status: "expired", expiredReason: "cli_refresh_pending")
+    let cases: [(name: String, hit: String, views: [AccountView], mode: PanelMode)] = [
+        ("01 Claude uses the sanitized status machine and opens no URL", claudeID, [codex, otherClaude, claude], .remoteSignIn(claudeCopy)),
+        ("02 Codex opens its own instructions and no URL", codexID, [claude, codex], .remoteSignIn(codexCopy)),
+        ("03 missing history key stays on main and opens no URL", claudeID, [otherClaude], .main),
+        ("04 missing product stays on main and opens no URL", claudeID, [codex], .main),
+        ("05 now-local account stays on main and opens no URL", claudeID, [local], .main),
+        ("06 now-offline account stays on main and opens no URL", claudeID, [offline], .main)
+    ]
+    let bounds = NSRect(x: 0, y: 0, width: PANEL_W, height: PANEL_H)
+    let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    let view = LimitsPanelView(frame: bounds)
+    view.claude = LimitData(present: false); view.codex = LimitData(present: false)
+    window.contentView = view
+    var opened: [String] = []
+    view.onOpenURL = { opened.append($0) }
+    for (index, test) in cases.enumerated() {
+        let label = "Remote sign-in AppKit " + test.name
+        AppKitSelfTestWatchdog.shared.begin(label)
+        let frame = RemoteAccountFrame(now: now, sync: sync, allViews: test.views,
+            visibleViews: test.views, displayedViews: test.views)
+        withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) {
+            view.mode = .main
+            opened.removeAll()
+            // Keep the original hit as the live account frame changes. The bitmap
+            // suite checks where this hit comes from. Here only mouseDown routes it.
+            let target = CGRect(x: 16, y: 16, width: 158, height: 80)
+            view.hits = [Hit(id: test.hit, rect: target)]
+            let point = view.convert(CGPoint(x: target.midX, y: target.midY), to: nil)
+            let timestamp = ProcessInfo.processInfo.systemUptime
+            guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point,
+                modifierFlags: [], timestamp: timestamp, windowNumber: window.windowNumber,
+                context: nil, eventNumber: index + 1, clickCount: 1, pressure: 1),
+                  let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point,
+                modifierFlags: [], timestamp: timestamp + 0.01, windowNumber: window.windowNumber,
+                context: nil, eventNumber: index + 1, clickCount: 1, pressure: 0) else {
+                check(false, label + " (mouse event allocation)"); return
+            }
+            view.mouseDown(with: down)
+            view.mouseUp(with: up)
+            check(view.mode == test.mode && opened.isEmpty, label)
+        }
+    }
+}
+
 // C5-14: inspect the actual Settings draw's error text and recovery hit together.
 // No PNG count change, callbacks, credentials, processes or real preferences.
 func runGitHubKeychainRetryAppKitSelfTests(check: (Bool, String) -> Void) {
@@ -10400,7 +10483,7 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
     check(remoteLimitsC2Failures == 0, "C2 remote-limits selftests (C2-01…C2-09)")
     check(runRemoteLimitsC3SelfTests() == 0, "C3 remote-limits model selftests (part A)")
     check(runRemoteLimitsC3BSelfTests() == 0, "C3 remote-limits model selftests (part B)")
-    runRemoteLimitsC5SelfTests(check: check)
+    let k344Render = runRemoteLimitsC5SelfTests(check: check)
     runGitHubKeychain341OwnerSelfTests(check: check)
     runGitHubKeychain341AdapterSelfTests(check: check)
     let manualPreferences = prefs
@@ -10436,6 +10519,8 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
           "C3-10 209 C3-B preview scenes")
     check(runRemoteLimitsC5AppKitTests(previewDir: previewDir, files: &previewFiles, check: check) == 4,
           "C5-25/26 actual render checks and four mockup previews")
+    k344Render(check)
+    runRemoteSignInAppKitSelfTests(check: check)
     watchdog.begin("Manual refresh UI setup")
     let manualEncoder = JSONEncoder(); manualEncoder.outputFormatting = [.sortedKeys]
     let manualIndexBefore = try! manualEncoder.encode(UsageLogs.shared.snapshot())
