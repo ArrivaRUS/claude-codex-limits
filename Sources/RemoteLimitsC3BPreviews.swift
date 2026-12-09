@@ -958,9 +958,117 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             }
         }
     }
+    func k344PriceButtons(_ views: [AccountView], language: String) {
+        AppKitSelfTestWatchdog.shared.begin("K344 price buttons " + language)
+        let beforeArguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        let beforeSync = SYNC_PREVIEW
+        var arguments = beforeArguments
+        arguments["lang"] = language; arguments["advanced"] = true; arguments["advHistExpanded"] = true
+        arguments["advHistProduct"] = "codex"
+        arguments["monitor_claude"] = true; arguments["monitor_codex"] = true
+        arguments["hiddenAccounts"] = [String](); arguments["accountSubscriptionUSD"] = [String: Double]()
+        // The argument domain would mask the price written by mouseDown.
+        arguments.removeValue(forKey: "productSubscriptionUSD")
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
+        let beforePrices = defaults.object(forKey: "productSubscriptionUSD")
+        defer {
+            defaults.set(beforePrices, forKey: "productSubscriptionUSD")
+            defaults.setVolatileDomain(beforeArguments, forName: UserDefaults.argumentDomain)
+            SYNC_PREVIEW = beforeSync
+        }
+        let initialPrices = ["claude": 100.0, "codex": 200.0]
+        let selectedPrices = ["claude": 100.0, "codex": 500.0]
+        defaults.set(initialPrices, forKey: "productSubscriptionUSD")
+        let syncUI = SyncUIState(phase: .on, lastSync: now)
+        SYNC_PREVIEW = syncUI
+        var frame = RemoteAccountFrame(now: now, sync: ReaderSyncState(phase: .on, lastReadOkAt: now),
+            allViews: views, visibleViews: views, displayedViews: views)
+        frame.subscriptions = historySubscriptions(views: views, index: historyPreviewIndex(views), now: now, language: language)
+
+        withRemoteRenderScene(frame: frame, timeZone: zone, manual: .idle) {
+            let about = AboutState(), empty = LimitData(present: false)
+            let height = settingsTotalHeight(about)
+            guard let ctx = bitmapContext(Int(PANEL_W), Int(ceil(height))) else {
+                check(false, "K344-P0 \(language): Settings bitmap allocation"); return
+            }
+            let size = CGSize(width: PANEL_W, height: height)
+            let hits = drawSettings(ctx, size: size, about: about)
+            let priceHits = hits.filter { $0.id.hasPrefix("productsub:") }
+            check(!priceHits.contains { $0.id.hasSuffix(":8") }, "K344-P1 \(language): no $8 price hit")
+            // Anchor the subscription rows to the drawn Sounds card below the
+            // GitHub section. Use the shared Settings card width and section gaps.
+            let sounds = hits.first { $0.id == "sounds:open" }?.rect
+            let expected = [("claude", [20, 100, 200]), ("codex", [20, 100, 200, 500])]
+            for (index, entry) in expected.enumerated() {
+                let (product, prices) = entry
+                let prefix = "productsub:" + product + ":"
+                let buttons = priceHits.filter { $0.id.hasPrefix(prefix) }.sorted { $0.rect.minX < $1.rect.minX }
+                check(buttons.map { $0.id } == prices.map { prefix + String($0) },
+                      "K344-P1 \(language)/\(product): exact price buttons from left to right")
+                let fitsRow = sounds.map { card -> Bool in
+                    let bottom = card.maxY + 2 * SET_GAP + remoteSyncCardHeight(syncUI) + SET_CAP_H
+                        + CGFloat(expected.count - 1 - index) * SET_ROW_H
+                    let row = CGRect(x: card.minX + 14 + 113, y: bottom,
+                        width: card.width - 14 - 113, height: SET_ROW_H)
+                    return Set(buttons.map { $0.rect.minY }).count == 1
+                        && buttons.allSatisfy { !$0.rect.isEmpty && row.contains($0.rect) }
+                        && zip(buttons, buttons.dropFirst()).allSatisfy { pair in pair.0.rect.maxX <= pair.1.rect.minX }
+                } ?? false
+                check(fitsRow, "K344-P2 \(language)/\(product): one row, clear of the label and inside the card")
+            }
+
+            func drawnHistoryPrices() -> [String: String] {
+                let height = advancedHeight(empty, empty)
+                guard let ctx = bitmapContext(Int(PANEL_W), Int(ceil(height))) else { return [:] }
+                var prices: [String: String] = [:]
+                _ = drawAdvanced(ctx, size: CGSize(width: PANEL_W, height: height), claude: empty, codex: empty,
+                    interval: 1800, updated: now) { element in
+                    if element.id == "money:claude:0" || element.id == "money:codex:0" {
+                        prices[element.id] = element.text
+                    }
+                }
+                return prices
+            }
+            func clickCodex500() -> Bool {
+                let id = "productsub:codex:500"
+                guard let hit = priceHits.first(where: { $0.id == id }) else { return false }
+                let center = CGPoint(x: hit.rect.midX, y: hit.rect.midY)
+                guard panelHit(at: center, hits: hits)?.id == id else { return false }
+                let bounds = CGRect(origin: .zero, size: size)
+                let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                defer { window.close() }
+                let view = LimitsPanelView(frame: bounds)
+                view.claude = empty; view.codex = empty
+                view.mode = .settings
+                window.contentView = view
+                view.hits = hits
+                let point = view.convert(center, to: nil), timestamp = ProcessInfo.processInfo.systemUptime
+                guard let down = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+                    timestamp: timestamp, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1),
+                      let up = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+                    timestamp: timestamp + 0.01, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0)
+                else { return false }
+                view.mouseDown(with: down)
+                view.mouseUp(with: up)
+                return true
+            }
+            let before = drawnHistoryPrices()
+            let clicked = clickCodex500()
+            let stored = defaults.object(forKey: "productSubscriptionUSD") as? [String: Double]
+            check(clicked && stored == selectedPrices, "K344-P3 \(language): $500 hit saves Codex price and keeps Claude price")
+            let suffix = language == "en" ? "/mo" : "/мес"
+            let claude = "$100" + suffix
+            check(before == ["money:claude:0": claude, "money:codex:0": "$200" + suffix]
+                  && drawnHistoryPrices() == ["money:claude:0": claude, "money:codex:0": "$500" + suffix],
+                  "K344-P3 \(language): actual History changes Codex from $200 to $500 immediately")
+        }
+    }
     // P1: two saved account prices are exposed as one product price/settings row.
     for language in ["ru", "en"] {
-        var local = fixture()[1]; local.isLocal = true; local.data.source = nil
+        let views = fixture()
+        k344PriceButtons(views, language: language)
+        var local = views[1]; local.isLocal = true; local.data.source = nil
         local.customCaption = language == "ru" ? "Работа" : "Work"; local.caption = local.customCaption!
         var older = local; older.isLocal = false; older.historyKey += "-old"; older.label = older.historyKey
         older.data.asOf = now.addingTimeInterval(-60); older.customCaption = nil; older.caption = ""
