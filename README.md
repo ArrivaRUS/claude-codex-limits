@@ -182,7 +182,7 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.4 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.5 and **Linux 0.5.2**.
 
 - **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
@@ -245,7 +245,10 @@ The bars, calendar and money come from the CLIs' own local transcripts — `~/.c
 and `~/.codex/sessions/**/rollout-*.jsonl` — which record every turn's token counts and model. So the
 percentages and the pace are account‑wide (whatever machine you used), while the bars, calendar and money
 cover what ran on this Mac — plus every other computer signed in to the same GitHub, if you turn on sync. With sync, a card can also show the limits of an account signed in only on another computer; its pace is calculated from that machine's reading time. The app indexes the transcripts incrementally (only bytes appended since the last pass) and prices tokens with a built‑in
-per‑model table of public API rates; unknown models are left unpriced rather than guessed. The
+per‑model table of public API rates. On macOS 3.4.5, Astra 6.2, Astra 6.3 and Sol 6.2 are included;
+unlisted Astra and Sol versions use the newest known rate in their family. Versions in the same family
+share one bar segment and colour. Codex bar values and API totals will rise after updating because
+Sol 6.2 was previously unpriced; other unknown models remain unpriced. The
 subscription price is inferred from your plan where possible (Claude's rate‑limit tier) and is editable
 in Settings — Codex plan names don't map to public prices, so that one is marked as an estimate until
 you set it. The app also keeps its own utilization samples (35 days, in `~/.claude-limits-monitor/`)
@@ -294,7 +297,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.4.dmg` from the [macOS 3.4.4 release](../../releases/tag/v3.4.4).
+1. Download `ClaudeCodexLimits-3.4.5.dmg` from the [macOS 3.4.5 release](../../releases/tag/v3.4.5).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -336,7 +339,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.4.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.5.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -350,7 +353,7 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.4 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.5 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
 - **Click a card** → open that product's limits page in the browser; on the Mac, a Claude Code or Codex card from another machine that needs sign-in opens instructions for that machine in the panel.
@@ -370,7 +373,7 @@ Opening the panel in Auto keeps its schedule. Errors and cached responses extend
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.4.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.5.dmg
 ```
 
 ## Project layout
