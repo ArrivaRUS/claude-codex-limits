@@ -1184,30 +1184,58 @@ final class UsageLogs {
 
 // ---- Prices & money -----------------------------------------------------------------------
 
-/// USD per 1M tokens. Cache-write prices are per the provider's 5-minute tier; Anthropic's
-/// 1-hour writes are billed at 2× input and handled in `apiCost`.
+/// USD per 1M tokens. Cache writes use the 5-minute Anthropic or 30-minute OpenAI rate.
+/// Anthropic's 1-hour writes are billed at 2× input in `apiCost`.
 struct ModelPrice { let input, output, cacheRead, cacheWrite: Double }
 
-/// Matched by prefix, most specific first. Unknown models cost nothing and are reported as
-/// "unpriced" so the money figures never silently include a guess.
+/// Match prefixes first, most specific first. Unlisted GPT versions of Astra and Sol
+/// use the newest listed version of their family. Other unmatched models stay unpriced.
 let MODEL_PRICES: [(prefix: String, price: ModelPrice)] = [
     ("claude-fable-5-1", ModelPrice(input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.5)),
     ("claude-fable",     ModelPrice(input: 10, output: 50, cacheRead: 1.0,  cacheWrite: 12.5)),
     ("claude-opus",      ModelPrice(input: 5,  output: 25, cacheRead: 0.5,  cacheWrite: 6.25)),
     ("claude-sonnet",    ModelPrice(input: 2,  output: 10, cacheRead: 0.2,  cacheWrite: 2.5)),
     ("claude-haiku",     ModelPrice(input: 1,  output: 5,  cacheRead: 0.1,  cacheWrite: 1.25)),
+    // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    ("gpt-6.3-astra",    ModelPrice(input: 8,  output: 40, cacheRead: 0.40, cacheWrite: 10)),
+    // https://developers.openai.com/api/docs/models/gpt-6.2-astra
+    ("gpt-6.2-astra",    ModelPrice(input: 8,  output: 40, cacheRead: 0.40, cacheWrite: 10)),
     ("gpt-6-astra",      ModelPrice(input: 10, output: 50, cacheRead: 1.0,  cacheWrite: 12.5)),
+    // https://developers.openai.com/api/docs/models/gpt-6.2-sol
+    ("gpt-6.2-sol",      ModelPrice(input: 2,  output: 10, cacheRead: 0.10, cacheWrite: 2.50)),
+    // https://developers.openai.com/api/docs/models/gpt-6.1-sol
+    ("gpt-6.1-sol",      ModelPrice(input: 2,  output: 10, cacheRead: 0.10, cacheWrite: 2.50)),
+    ("gpt-6-sol",        ModelPrice(input: 4,  output: 20, cacheRead: 0.4,  cacheWrite: 5.0)),
     ("gpt-6-luna",       ModelPrice(input: 1,  output: 5,  cacheRead: 0.1,  cacheWrite: 1.25)),
     ("gpt-5.6",          ModelPrice(input: 4,  output: 20, cacheRead: 0.4,  cacheWrite: 5.0)),
-    // Owner-approved rates, from retellings of the OpenAI announcement; official page not verified.
-    // https://codersera.com/blog/gpt-6-1-sol-complete-guide-2026/
-    ("gpt-6.1-sol",      ModelPrice(input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50)),
-    ("gpt-6-sol",        ModelPrice(input: 4,  output: 20, cacheRead: 0.4,  cacheWrite: 5.0)),
     ("gpt-reserve",      ModelPrice(input: 4,  output: 20, cacheRead: 0.4,  cacheWrite: 5.0)),
     ("codex-auto-review", ModelPrice(input: 4, output: 20, cacheRead: 0.4,  cacheWrite: 5.0)),
 ]
+
+/// gpt-<numeric version>-<family> with an optional hyphenated suffix.
+private func codexFamilyVersion(_ id: String) -> (family: Substring, version: [Int])? {
+    let fields = id.split(separator: "-", maxSplits: 3, omittingEmptySubsequences: false)
+    guard fields.count >= 3, fields[0] == "gpt", fields[2] == "astra" || fields[2] == "sol" else { return nil }
+    var version: [Int] = []
+    for part in fields[1].split(separator: ".", omittingEmptySubsequences: false) {
+        guard part.first?.isNumber == true, let number = Int(part) else { return nil }
+        version.append(number)
+    }
+    return (fields[2], version)
+}
+
 func modelPrice(_ model: String) -> ModelPrice? {
-    MODEL_PRICES.first { model.hasPrefix($0.prefix) }?.price
+    if let match = MODEL_PRICES.first(where: { model.hasPrefix($0.prefix) }) { return match.price }
+    guard let family = codexFamilyVersion(model)?.family else { return nil }
+    var newest: [Int] = []
+    var price: ModelPrice?
+    for entry in MODEL_PRICES {
+        guard let candidate = codexFamilyVersion(entry.prefix), candidate.family == family,
+              newest.lexicographicallyPrecedes(candidate.version) else { continue }
+        newest = candidate.version
+        price = entry.price
+    }
+    return price
 }
 func apiCost(_ model: String, _ u: DayModelUsage) -> Double? {
     guard let p = modelPrice(model) else { return nil }
@@ -1380,8 +1408,8 @@ func paceVerdict(_ p: WindowPace) -> String {
 
 // ---- View model for the Advanced screen ---------------------------------------------------
 
-/// One day of a stacked bar: the per-model split (biggest first), with models under 3% of
-/// the day folded into "other" so the stack never has a sliver you can't read.
+/// Keep the model IDs of visible families until drawing. Families outside the weekly
+/// top three or below 3% of this day's spend are folded into "other".
 struct StackedDay {
     let day: String, weekday: Int          // weekday: 1 = Monday … 7 = Sunday
     let usd: Double, turns: Int
@@ -1394,7 +1422,7 @@ struct AdvancedProduct {
     let limits: [PacedLimit]
     let resetCredits: Int?
     let days7: [StackedDay]
-    let legend: [String]                   // models by 7-day spend, "other" last when present
+    let legend: [String]                   // visible families by 7-day spend, "other" last when present
     let calendar: [DayUsage]               // last 42 calendar days, oldest first
     let calendarMax: Double
 }
@@ -1403,26 +1431,39 @@ func advancedProduct(_ d: LimitData, product: String, index: UsageIndex, acct: S
     let days = dailyUsage(product, days: 42, index: index, now: remoteRenderNow())
     let last7 = Array(days.suffix(7))
     let todayKey = dayKey(remoteRenderNow())
-    // legend: models ranked by spend across the 7 days; anything under 3% of a day → "other"
+    // Apply both cutoffs to family totals, leaving the calendar's per-model rows intact.
+    let otherName = advModelFamily("other", product: product).name
     var spend: [String: Double] = [:]
-    for dd in last7 { for r in dd.byModel { spend[r.model, default: 0] += r.usd } }
-    let ranked = spend.sorted { $0.value > $1.value }.map { $0.key }
-    let top = Array(ranked.prefix(3))
+    let dailySpend = last7.map { day -> [String: Double] in
+        var totals: [String: Double] = [:]
+        for row in day.byModel where row.usd > 0 {
+            let family = advModelFamily(row.model, product: product).name
+            totals[family, default: 0] += row.usd
+            if family != otherName { spend[family, default: 0] += row.usd }
+        }
+        return totals
+    }
+    let top = spend.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+        .prefix(3).map { $0.key }
+    var visible = Set<String>()
     var hasOther = false
-    let stacked: [StackedDay] = last7.map { dd in
-        var parts: [(String, Double)] = []
+    let stacked: [StackedDay] = zip(last7, dailySpend).map { dd, totals in
+        var parts: [(model: String, usd: Double)] = []
         var other = 0.0
-        for r in dd.byModel {
-            if top.contains(r.model), dd.usd > 0, r.usd / dd.usd >= 0.03 { parts.append((r.model, r.usd)) }
-            else { other += r.usd }
+        for r in dd.byModel where r.usd > 0 {
+            let family = advModelFamily(r.model, product: product).name
+            if top.contains(family), dd.usd > 0, totals[family, default: 0] / dd.usd >= 0.03 {
+                parts.append((r.model, r.usd))
+                visible.insert(family)
+            } else { other += r.usd }
         }
         if other > 0 { parts.append(("other", other)); hasOther = true }
         let wd = remoteRenderCalendar().component(.weekday, from: dayKeyFormatter.date(from: dd.day) ?? remoteRenderNow())
         return StackedDay(day: dd.day, weekday: wd == 1 ? 7 : wd - 1, usd: dd.usd, turns: dd.turns,
-                          parts: parts.map { (model: $0.0, usd: $0.1) }, isToday: dd.day == todayKey)
+                          parts: parts, isToday: dd.day == todayKey)
     }
     return AdvancedProduct(product: product, limits: pacedLimits(d, product: product, acct: acct), resetCredits: d.resetCredits,
-                           days7: stacked, legend: top + (hasOther ? ["other"] : []),
+                           days7: stacked, legend: top.filter { visible.contains($0) } + (hasOther ? ["other"] : []),
                            calendar: days, calendarMax: days.map { $0.usd }.max() ?? 0)
 }
 
@@ -6128,7 +6169,7 @@ func advModelFamily(_ id: String, product: String) -> (name: String, color: NSCo
         if id == "other" { return (tr("прочие", "other"), ADV_SESSION) }
         return (modelDisplayName(id).split(separator: " ").first.map(String.init) ?? id, ADV_SESSION)
     }
-    if id.hasPrefix("gpt-6-astra") { return ("Astra", ADV_MODEL[1]) }
+    if codexFamilyVersion(id)?.family == "astra" { return ("Astra", ADV_MODEL[1]) }
     if id.contains("-sol") { return ("Sol", ADV_LINK) }
     return (tr("прочие", "other"), gray(1, 0.28))
 }
