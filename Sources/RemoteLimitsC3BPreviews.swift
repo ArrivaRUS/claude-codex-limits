@@ -752,6 +752,68 @@ func c3VerifyPreviewManifest(previewDir: URL, files: [String], check: (Bool, Str
     return failures
 }
 
+private func renderK345AdvancedPreviews(previewDir: URL, check: (Bool, String) -> Void) {
+    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k345-previews", isDirectory: true)
+    let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+
+    let week = k345CodexWeek()
+    var codex = c3PreviewView(product: "codex")
+    codex.isLocal = true
+    codex.caption = ""
+    codex.data = LimitData(weekly: 57, weeklyReset: k345Now.addingTimeInterval(2 * 86_400), plan: "pro", asOf: k345Now)
+    codex.usageDays = week.index.days["codex"] ?? [:]
+    let views = [codex]
+    let empty = LimitData(present: false)
+    let pixelsWide = Int(PANEL_W * 2)
+
+    for language in ["ru", "en"] {
+        let name = "k345-advanced-codex-\(language).png"
+        AppKitSelfTestWatchdog.shared.begin("K345 " + name)
+        var preferences = saved
+        preferences["lang"] = language
+        preferences["advanced"] = true
+        preferences["advHistExpanded"] = true
+        preferences["advHistProduct"] = "codex"
+        preferences["monitor_claude"] = false
+        preferences["monitor_codex"] = true
+        preferences["autoPoll"] = true
+        preferences["interval"] = 1800
+        preferences["subCodex"] = 200.0
+        preferences["productSubscriptionUSD"] = [String: Double]()
+        preferences["accountSubscriptionUSD"] = [String: Double]()
+        defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+
+        var frame = RemoteAccountFrame(now: k345Now, sync: ReaderSyncState(phase: .on, lastReadOkAt: k345Now),
+            allViews: views, visibleViews: views, displayedViews: views)
+        frame.subscriptions = withRemoteRenderScene(frame: frame, timeZone: k345TimeZone, manual: .idle) {
+            historySubscriptions(views: views, index: week.index, now: k345Now, language: language)
+        }
+        let image: CGImage? = withRemoteRenderScene(frame: frame, timeZone: k345TimeZone, manual: .idle) {
+            let height = advancedHeight(empty, empty)
+            guard height.isFinite, height > 0, let ctx = bitmapContext(pixelsWide, Int(ceil(height * 2))) else { return nil }
+            ctx.scaleBy(x: 2, y: 2)
+            let hits = drawAdvanced(ctx, size: CGSize(width: PANEL_W, height: height), claude: empty, codex: empty,
+                interval: 1800, updated: k345Now)
+            // This hit confirms the expanded Codex scene. The chart fills themselves have no draw records or hits.
+            guard hits.contains(where: { $0.id == "moneysubscription:codex" }) else { return nil }
+            return ctx.makeImage()
+        }
+        let ok: Bool
+        if directoryReady, let image = image,
+           let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,
+               "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, image, nil)
+            ok = CGImageDestinationFinalize(destination)
+        } else {
+            ok = false
+        }
+        check(ok, "K345-PNG " + name)
+    }
+}
+
 /// C5-25/26 run only after NSApplication registration. Every rectangle/text width
 /// below is reported by the real drawAdvanced bitmap pass, never a layout replica.
 @discardableResult
@@ -1180,6 +1242,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             check(historyMoneyRows(subscriptions).first?.monthly.contains("$200") == true, "C5-24 P1 settings selection immediately changes history")
         }
     }
+    renderK345AdvancedPreviews(previewDir: previewDir, check: check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }

@@ -1665,6 +1665,159 @@ private func c5C523(_ check: C5Check) {
     }
 }
 
+let k345Now = Date(timeIntervalSince1970: 1_797_177_600) // 2026-12-13 16:00 UTC
+let k345TimeZone = TimeZone(secondsFromGMT: 0)!
+
+// Shared with the actual Advanced previews. Fix the input rates in the fixture
+// so a pricing regression cannot be hidden by changing the input token counts.
+func k345CodexWeek() -> (index: UsageIndex, dailyUSD: [[String: Double]], dates: [String]) {
+    let models: [(id: String, inputRate: Int, usd: [Int])] = [
+        ("gpt-6.2-sol",   2, [72, 66, 80, 60, 100, 64, 84]),
+        ("gpt-6.2-astra", 8, [40, 46, 48, 32,  64, 48, 40]),
+        ("gpt-6.1-sol",   2, [20, 16, 24, 18,  22, 14, 20]),
+        ("gpt-6.3-astra", 8, [ 6,  8, 10,  6,  12,  8, 10])
+    ]
+    let dates = (7...13).map { String(format: "2026-12-%02d", $0) }
+    var index = UsageIndex(), dailyUSD: [[String: Double]] = []
+    for (offset, date) in dates.enumerated() {
+        var expected: [String: Double] = [:]
+        for model in models {
+            let usd = model.usd[offset]
+            index.add("codex", date, model.id, DayModelUsage(input: usd * (1_000_000 / model.inputRate), turns: 1))
+            expected[model.id] = Double(usd)
+        }
+        dailyUSD.append(expected)
+    }
+    return (index, dailyUSD, dates)
+}
+
+private func k345Pricing(_ check: C5Check) {
+    func rates(_ price: ModelPrice?) -> [Double]? {
+        price.map { [$0.input, $0.output, $0.cacheRead, $0.cacheWrite] }
+    }
+    let astra: [Double] = [8, 40, 0.40, 10]
+    let sol: [Double] = [2, 10, 0.10, 2.50]
+    let legacyAstra: [Double] = [10, 50, 1.0, 12.5]
+    let usage = DayModelUsage(input: 1_000_000, output: 2_000_000, cacheRead: 3_000_000,
+                              cacheWrite5m: 4_000_000, cacheWrite1h: 5_000_000, turns: 1)
+    let newModels: [(model: String, rates: [Double], usd: Double, priceID: String, costID: String)] = [
+        ("gpt-6.2-astra", astra, 209.20, "01", "04"),
+        ("gpt-6.3-astra", astra, 209.20, "02", "05"),
+        ("gpt-6.2-sol", sol, 52.30, "03", "06")
+    ]
+    for (model, expectedRates, expectedUSD, priceID, costID) in newModels {
+        let entry = MODEL_PRICES.first { $0.prefix == model }
+        check(rates(entry?.price) == expectedRates && rates(modelPrice(model)) == expectedRates,
+              "K345-\(priceID) \(model) has an explicit price with all four rates")
+        check(apiCost(model, usage).map { abs($0 - expectedUSD) < 1e-9 } ?? false,
+              "K345-\(costID) \(model) bills all five token counters")
+    }
+    let standard: [Double] = [4, 20, 0.4, 5.0]
+    let legacy: [(String, [Double])] = [
+        ("claude-fable-5-1", [10, 50, 0.25, 12.5]), ("claude-fable-5", [10, 50, 1.0, 12.5]),
+        ("claude-opus-4-6", [5, 25, 0.5, 6.25]), ("claude-sonnet-4-6", [2, 10, 0.2, 2.5]),
+        ("claude-haiku-4-5", [1, 5, 0.1, 1.25]), ("gpt-6-astra", legacyAstra), ("gpt-6.1-sol", [2, 10, 0.10, 2.50]),
+        ("gpt-6-sol", standard), ("gpt-6-luna", [1, 5, 0.1, 1.25]), ("gpt-5.6", standard),
+        ("gpt-reserve", standard), ("codex-auto-review", standard)
+    ]
+    let repriced = legacy.filter { rates(modelPrice($0.0)) != $0.1 }.map { $0.0 }
+    check(repriced.isEmpty, "K345-07 legacy Claude and Codex rates are unchanged" +
+          (repriced.isEmpty ? "" : " (mismatch: \(repriced.joined(separator: ", ")))"))
+    check(rates(modelPrice("gpt-6-astra-x")) == legacyAstra, "K345-08 a direct prefix wins over family fallback")
+    check(rates(modelPrice("gpt-6.4-astra")) == astra, "K345-09 an unlisted Astra uses the newest Astra rate")
+    check(rates(modelPrice("gpt-6.3-sol")) == sol, "K345-10 an unlisted Sol uses the newest Sol rate")
+    check(rates(modelPrice("gpt-7-sol")) == sol, "K345-11 a new major version of Sol uses the newest Sol rate")
+    let unknown = ["gpt-7-luna", "gpt-x-astra", "gpt--astra", "astra", "unknown-k345"]
+    check(unknown.allSatisfy { modelPrice($0) == nil && apiCost($0, usage) == nil },
+          "K345-12 nonfamily and malformed model IDs stay unpriced")
+}
+
+private func k345AdvancedModels(_ check: C5Check) {
+    let astra = advModelFamily("gpt-6-astra", product: "codex")
+    let astraIDs = ["gpt-6.2-astra", "gpt-6.3-astra", "gpt-6.3-astra-mini", "gpt-6-astra"]
+    let astraVersions = astraIDs.map { advModelFamily($0, product: "codex") }
+    check(astraVersions.allSatisfy { $0.name == "Astra" }, "K345-13 numeric Astra versions and suffixes share the Astra name")
+    check(astraVersions.allSatisfy { $0.color.isEqual(astra.color) }, "K345-14 numeric Astra versions share the original Astra color")
+    check(advModelFamily("gpt-6.2-sol", product: "codex").name == "Sol", "K345-15 Sol 6.2 belongs to Sol")
+
+    let week = k345CodexWeek()
+    let frame = RemoteAccountFrame(now: k345Now, sync: ReaderSyncState(phase: .on, lastReadOkAt: k345Now),
+        allViews: [], visibleViews: [], displayedViews: [])
+    withRemoteRenderScene(frame: frame, timeZone: k345TimeZone, manual: .idle) {
+        let limits = LimitData(present: false)
+        let codex = advancedProduct(limits, product: "codex", index: week.index)
+        let hasWeek = codex.days7.map { $0.day } == week.dates
+        check(hasWeek && codex.days7.allSatisfy { !$0.parts.contains { $0.model == "other" } },
+              "K345-16 all seven Codex bars have no other bucket with only two eligible families")
+        let astraIDs: Set<String> = ["gpt-6.2-astra", "gpt-6.3-astra"]
+        check(hasWeek && codex.days7.allSatisfy { day in
+            let paidModels = day.parts.filter { $0.usd > 0 }.map { $0.model }
+            return astraIDs.isSubset(of: paidModels)
+        }, "K345-17 both Astra versions contribute to parts on every day")
+        check(hasWeek && codex.days7.allSatisfy { day in
+            let sum = day.parts.reduce(0) { $0 + $1.usd }
+            return day.usd > 0 && abs(sum - day.usd) < 1e-9
+        }, "K345-18 the parts sum to each Codex day's spend exactly once")
+
+        var thresholds = UsageIndex()
+        func add(_ product: String, _ day: String, _ model: String, _ input: Int) {
+            thresholds.add(product, day, model, DayModelUsage(input: input, turns: 1))
+        }
+        let first = "2026-12-11", second = "2026-12-12", today = "2026-12-13"
+        add("codex", second, "gpt-6.2-sol", 48_000_000) // $96 + $2 + $2
+        add("codex", second, "gpt-6.2-astra", 250_000)
+        add("codex", second, "gpt-6.3-astra", 250_000)
+        add("codex", today, "gpt-6.2-sol", 48_500_000) // $97 + $3
+        add("codex", today, "gpt-6.2-astra", 375_000)
+
+        add("claude", first, "claude-opus-4-6", 18_800_000) // $94 + $2 + $2 + $2
+        add("claude", first, "claude-fable-5", 200_000)
+        add("claude", first, "claude-fable-5-1", 200_000)
+        add("claude", first, "claude-sonnet-4-6", 1_000_000)
+        add("claude", second, "claude-fable-5", 9_600_000) // $96 + $2 + $2
+        add("claude", second, "claude-opus-4-6", 400_000)
+        add("claude", second, "claude-opus-4-7", 400_000)
+        add("claude", today, "claude-opus-4-6", 18_200_000) // $91 + $2.50 + $2.50 + $4
+        add("claude", today, "claude-sonnet-4-5", 1_250_000)
+        add("claude", today, "claude-sonnet-4-6", 1_250_000)
+        add("claude", today, "claude-haiku-4-5", 4_000_000)
+
+        let codexThreshold = advancedProduct(limits, product: "codex", index: thresholds)
+        let claudeThreshold = advancedProduct(limits, product: "claude", index: thresholds)
+        func parts(_ product: AdvancedProduct, _ date: String, _ model: String, usd: Double) -> Bool {
+            guard let day = product.days7.first(where: { $0.day == date }), day.usd == 100 else { return false }
+            let matches = day.parts.filter { $0.model == model }
+            return matches.count == 1 && matches.first?.usd == usd
+        }
+        check(parts(codexThreshold, second, "gpt-6.2-astra", usd: 2)
+              && parts(codexThreshold, second, "gpt-6.3-astra", usd: 2), "K345-19 two 2% Astra versions stay visible at 4% together")
+        check(parts(codexThreshold, today, "gpt-6.2-astra", usd: 3), "K345-20 exactly 3% stays visible")
+        let lowSonnet = claudeThreshold.days7.first { $0.day == first }
+        check(parts(claudeThreshold, first, "other", usd: 2)
+              && lowSonnet?.parts.contains(where: { $0.model == "claude-sonnet-4-6" }) == false,
+              "K345-21 a weekly top-three Sonnet day at 2% folds into other")
+        check(parts(claudeThreshold, first, "claude-fable-5", usd: 2)
+              && parts(claudeThreshold, first, "claude-fable-5-1", usd: 2), "K345-22 two 2% Fable versions stay visible together")
+        check(parts(claudeThreshold, second, "claude-opus-4-6", usd: 2)
+              && parts(claudeThreshold, second, "claude-opus-4-7", usd: 2), "K345-23 two 2% Opus versions stay visible together")
+        let lowHaiku = claudeThreshold.days7.first { $0.day == today }
+        check(parts(claudeThreshold, today, "other", usd: 4)
+              && lowHaiku?.parts.contains(where: { $0.model == "claude-haiku-4-5" }) == false,
+              "K345-24 fourth-ranked Haiku folds into other despite a 4% day")
+        check(parts(claudeThreshold, today, "claude-sonnet-4-5", usd: 2.5)
+              && parts(claudeThreshold, today, "claude-sonnet-4-6", usd: 2.5), "K345-25 Sonnet versions group by the first word of their display name")
+
+        let calendarWeek = Array(codex.calendar.suffix(7))
+        let keepsVersions = calendarWeek.map { $0.day } == week.dates && zip(calendarWeek, week.dailyUSD).allSatisfy { day, expected in
+            day.byModel.count == expected.count && Set(day.byModel.map { $0.model }) == Set(expected.keys)
+                && day.byModel.allSatisfy { expected[$0.model] == $0.usd }
+        }
+        let claudeCalendarDay = claudeThreshold.calendar.first { $0.day == first }
+        let keepsFoldedModel = claudeCalendarDay?.byModel.contains { $0.model == "claude-sonnet-4-6" && $0.usd == 2 }
+        check(keepsVersions && keepsFoldedModel == true, "K345-26 calendar rows retain each model version and its API spend")
+    }
+}
+
 private func c5C524Fixture() -> (UsageIndex, SyncRemoteCache, [AccountView]) {
     let day = "2026-10-30", stamp = ISO8601DateFormatter().string(from: C5_NOW)
     let codexLabel = accountLabel(product: "codex", localId: "c524-own-codex", gistId: "c524-gist")!
@@ -1798,6 +1951,7 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String
     c5C520(check); k343ExpiredCard(check)
     let k344Render = k344RemoteSignIn(check)
     c5C521(check); c5C522(check); c5C523(check)
+    k345Pricing(check); k345AdvancedModels(check)
     c5C524(check)
     return k344Render
 }
