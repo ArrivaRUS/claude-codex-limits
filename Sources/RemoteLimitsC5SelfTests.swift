@@ -1691,6 +1691,15 @@ func k345CodexWeek() -> (index: UsageIndex, dailyUSD: [[String: Double]], dates:
     return (index, dailyUSD, dates)
 }
 
+func k345SignedCodexDay() -> (index: UsageIndex, date: String) {
+    let date = "2026-12-13"
+    var index = UsageIndex()
+    index.add("codex", date, "gpt-6.1-sol", DayModelUsage(input: 49_500_000, turns: 1)) // $99
+    index.add("codex", date, "gpt-6-luna", DayModelUsage(input: 2_000_000, turns: 1))   // $2 in other
+    index.add("codex", date, "gpt-6-astra", DayModelUsage(output: -60_000, turns: 1))   // −$3 in other
+    return (index, date)
+}
+
 private func k345Pricing(_ check: C5Check) {
     func rates(_ price: ModelPrice?) -> [Double]? {
         price.map { [$0.input, $0.output, $0.cacheRead, $0.cacheWrite] }
@@ -1730,6 +1739,39 @@ private func k345Pricing(_ check: C5Check) {
     let unknown = ["gpt-7-luna", "gpt-x-astra", "gpt--astra", "astra", "unknown-k345"]
     check(unknown.allSatisfy { modelPrice($0) == nil && apiCost($0, usage) == nil },
           "K345-12 nonfamily and malformed model IDs stay unpriced")
+
+    let joinedSuffixes = ["gpt-6.3-astral", "gpt-6.2-solar", "gpt-6-astral", "gpt-6.1-solar"]
+    check(joinedSuffixes.allSatisfy { modelPrice($0) == nil }, "K345-27 Astra and Sol prices require a family boundary")
+
+    let olderAstra = ModelPrice(input: 11, output: 51, cacheRead: 1.1, cacheWrite: 13)
+    let newerAstra = ModelPrice(input: 12, output: 52, cacheRead: 1.2, cacheWrite: 14)
+    let olderSol = ModelPrice(input: 3, output: 13, cacheRead: 0.3, cacheWrite: 3.5)
+    let newerSol = ModelPrice(input: 4, output: 14, cacheRead: 0.4, cacheWrite: 4.5)
+    let table: [(prefix: String, price: ModelPrice)] = [
+        ("gpt-6.9-astra", olderAstra), ("gpt-6.10-astra", newerAstra),
+        ("gpt-6.9-sol", olderSol), ("gpt-6.10-sol", newerSol)
+    ]
+    let tableOrders = [table, Array(table.reversed())]
+    check(rates(modelPrice("gpt-6.3-astra-2026-12-01")) == astra
+          && rates(modelPrice("gpt-6.3-astra-mini")) == astra
+          && rates(modelPrice("gpt-6.2-sol-2026-11-30")) == sol
+          && tableOrders.allSatisfy { entries in
+              rates(modelPrice("gpt-6.9-astra-2026-12-01", table: entries)) == rates(olderAstra)
+                  && rates(modelPrice("gpt-6.9-astra-mini", table: entries)) == rates(olderAstra)
+                  && rates(modelPrice("gpt-6.9-sol-2026-11-30", table: entries)) == rates(olderSol)
+          }, "K345-28 dated and mini suffixes keep the rate of their own version")
+    check(rates(modelPrice("claude-fable-5-1latest")) == [10, 50, 0.25, 12.5]
+          && rates(modelPrice("codex-auto-reviewer")) == standard
+          && rates(modelPrice("gpt-6-lunar")) == [1, 5, 0.1, 1.25],
+          "K345-29 Claude, auto-review and Luna keep ordinary prefix matching")
+    check(tableOrders.allSatisfy { rates(modelPrice("gpt-6.11-astra", table: $0)) == rates(newerAstra) },
+          "K345-30 Astra fallback chooses 6.10 over 6.9 in either table order")
+    check(tableOrders.allSatisfy { rates(modelPrice("gpt-6.11-sol", table: $0)) == rates(newerSol) },
+          "K345-31 Sol fallback chooses 6.10 over 6.9 in either table order")
+    check(tableOrders.allSatisfy { entries in
+        rates(modelPrice("gpt-6.9-astra", table: entries)) == rates(olderAstra)
+            && rates(modelPrice("gpt-6.9-sol", table: entries)) == rates(olderSol)
+    }, "K345-32 a direct match in the supplied table wins over a newer fallback")
 }
 
 private func k345AdvancedModels(_ check: C5Check) {
@@ -1815,6 +1857,32 @@ private func k345AdvancedModels(_ check: C5Check) {
         let claudeCalendarDay = claudeThreshold.calendar.first { $0.day == first }
         let keepsFoldedModel = claudeCalendarDay?.byModel.contains { $0.model == "claude-sonnet-4-6" && $0.usd == 2 }
         check(keepsVersions && keepsFoldedModel == true, "K345-26 calendar rows retain each model version and its API spend")
+
+        func fractionalDay(astra63Input: Int) -> StackedDay? {
+            var index = UsageIndex()
+            index.add("codex", today, "gpt-6.2-astra", DayModelUsage(input: 18_750, turns: 1))
+            index.add("codex", today, "gpt-6.3-astra", DayModelUsage(input: astra63Input, turns: 1))
+            index.add("codex", today, "gpt-6.2-sol", DayModelUsage(input: 7_275_000, turns: 1))
+            return advancedProduct(limits, product: "codex", index: index).days7.first { $0.day == today }
+        }
+        let onBoundary = fractionalDay(astra63Input: 37_500)?.parts ?? []
+        check(onBoundary.map { $0.model }.sorted() == ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"],
+              "K345-33 both Astra versions stay visible at a fractional 3% boundary")
+        let belowBoundary = fractionalDay(astra63Input: 37_499)?.parts ?? []
+        let remainder = belowBoundary.first { $0.model == "other" }?.usd ?? 0
+        check(belowBoundary.map { $0.model }.sorted() == ["gpt-6.2-sol", "other"]
+              && abs(remainder - 0.449_992) < 1e-9,
+              "K345-34 one input token below the boundary folds both Astra versions into other")
+
+        let signed = k345SignedCodexDay()
+        let signedProduct = advancedProduct(limits, product: "codex", index: signed.index)
+        let signedDay = signedProduct.days7.first { $0.day == signed.date }
+        let signedParts = signedDay?.parts ?? []
+        let signedSum = signedParts.reduce(0) { $0 + $1.usd }
+        check(signedDay?.usd == 98 && signedSum == signedDay?.usd
+              && signedParts.contains { $0.model == "other" && $0.usd == -1 },
+              "K345-35 a negative other remainder preserves the day's signed total")
+        check(signedProduct.legend == ["Sol"], "K345-36 a negative other remainder stays out of the legend")
     }
 }
 

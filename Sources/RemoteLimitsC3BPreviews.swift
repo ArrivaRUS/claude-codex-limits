@@ -760,18 +760,17 @@ private func renderK345AdvancedPreviews(previewDir: URL, check: (Bool, String) -
     defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
 
     let week = k345CodexWeek()
-    var codex = c3PreviewView(product: "codex")
-    codex.isLocal = true
-    codex.caption = ""
-    codex.data = LimitData(weekly: 57, weeklyReset: k345Now.addingTimeInterval(2 * 86_400), plan: "pro", asOf: k345Now)
-    codex.usageDays = week.index.days["codex"] ?? [:]
-    let views = [codex]
     let empty = LimitData(present: false)
     let pixelsWide = Int(PANEL_W * 2)
 
-    for language in ["ru", "en"] {
-        let name = "k345-advanced-codex-\(language).png"
-        AppKitSelfTestWatchdog.shared.begin("K345 " + name)
+    func render(_ index: UsageIndex, language: String) -> (bitmap: CGContext?, bars: [AdvancedDrawElement]) {
+        var codex = c3PreviewView(product: "codex")
+        codex.isLocal = true
+        codex.caption = ""
+        codex.data = LimitData(weekly: 57, weeklyReset: k345Now.addingTimeInterval(2 * 86_400), plan: "pro", asOf: k345Now)
+        codex.usageDays = index.days["codex"] ?? [:]
+        let views = [codex]
+
         var preferences = saved
         preferences["lang"] = language
         preferences["advanced"] = true
@@ -789,20 +788,30 @@ private func renderK345AdvancedPreviews(previewDir: URL, check: (Bool, String) -
         var frame = RemoteAccountFrame(now: k345Now, sync: ReaderSyncState(phase: .on, lastReadOkAt: k345Now),
             allViews: views, visibleViews: views, displayedViews: views)
         frame.subscriptions = withRemoteRenderScene(frame: frame, timeZone: k345TimeZone, manual: .idle) {
-            historySubscriptions(views: views, index: week.index, now: k345Now, language: language)
+            historySubscriptions(views: views, index: index, now: k345Now, language: language)
         }
-        let image: CGImage? = withRemoteRenderScene(frame: frame, timeZone: k345TimeZone, manual: .idle) {
+        return withRemoteRenderScene(frame: frame, timeZone: k345TimeZone, manual: .idle) {
             let height = advancedHeight(empty, empty)
-            guard height.isFinite, height > 0, let ctx = bitmapContext(pixelsWide, Int(ceil(height * 2))) else { return nil }
+            guard height.isFinite, height > 0, let ctx = bitmapContext(pixelsWide, Int(ceil(height * 2))) else { return (nil, []) }
             ctx.scaleBy(x: 2, y: 2)
+            var bars: [AdvancedDrawElement] = []
             let hits = drawAdvanced(ctx, size: CGSize(width: PANEL_W, height: height), claude: empty, codex: empty,
-                interval: 1800, updated: k345Now)
-            // This hit confirms the expanded Codex scene. The chart fills themselves have no draw records or hits.
-            guard hits.contains(where: { $0.id == "moneysubscription:codex" }) else { return nil }
-            return ctx.makeImage()
+                interval: 1800, updated: k345Now, record: { element in
+                    if element.id.hasPrefix("bar:") { bars.append(element) }
+                })
+            guard hits.contains(where: { $0.id == "moneysubscription:codex" }) else { return (nil, []) }
+            return (ctx, bars)
         }
+    }
+
+    var weeklyBars: [[AdvancedDrawElement]] = []
+    for language in ["ru", "en"] {
+        let name = "k345-advanced-codex-\(language).png"
+        AppKitSelfTestWatchdog.shared.begin("K345 " + name)
+        let rendered = render(week.index, language: language)
+        weeklyBars.append(rendered.bars)
         let ok: Bool
-        if directoryReady, let image = image,
+        if directoryReady, let image = rendered.bitmap?.makeImage(),
            let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,
                "public.png" as CFString, 1, nil) {
             CGImageDestinationAddImage(destination, image, nil)
@@ -812,6 +821,30 @@ private func renderK345AdvancedPreviews(previewDir: URL, check: (Bool, String) -
         }
         check(ok, "K345-PNG " + name)
     }
+
+    let expectedIDs = week.dates.flatMap { ["bar:codex:\($0):Astra", "bar:codex:\($0):Sol"] }.sorted()
+    check(weeklyBars.allSatisfy { $0.map { $0.id }.sorted() == expectedIDs },
+          "K345-37 each of the seven Codex bars draws Astra and Sol exactly once in both locales")
+
+    // The first day is $46 Astra and $92 Sol, scaled by the $198 peak day.
+    let expectedAstraHeight = max(0.6, CGFloat(28) * 46 / 198)
+    let expectedSolHeight = max(0.6, CGFloat(28) * 92 / 198)
+    let firstDay = week.dates[0]
+    check(weeklyBars.allSatisfy { bars in
+        guard let astra = bars.first(where: { $0.id == "bar:codex:\(firstDay):Astra" })?.rect.size.height,
+              let sol = bars.first(where: { $0.id == "bar:codex:\(firstDay):Sol" })?.rect.size.height,
+              astra > 0, sol > 0 else { return false }
+        return abs(astra / sol - expectedAstraHeight / expectedSolHeight) < 1e-6
+            && abs(astra - expectedAstraHeight) < 1e-6 && abs(sol - expectedSolHeight) < 1e-6
+    }, "K345-38 the first day has the expected unclipped heights and Astra-to-Sol ratio")
+
+    AppKitSelfTestWatchdog.shared.begin("K345 signed Codex day")
+    let signed = k345SignedCodexDay()
+    let signedBars = render(signed.index, language: "en").bars
+    check(signedBars.map { $0.id } == ["bar:codex:\(signed.date):Sol"] && signedBars.allSatisfy { bar in
+        let height = bar.rect.size.height
+        return height.isFinite && height > 0
+    }, "K345-39 the signed day draws only its positive Sol segment")
 }
 
 /// C5-25/26 run only after NSApplication registration. Every rectangle/text width
