@@ -1224,12 +1224,17 @@ private func codexFamilyVersion(_ id: String) -> (family: Substring, version: [I
     return (fields[2], version)
 }
 
-func modelPrice(_ model: String) -> ModelPrice? {
-    if let match = MODEL_PRICES.first(where: { model.hasPrefix($0.prefix) }) { return match.price }
+func modelPrice(_ model: String, table: [(prefix: String, price: ModelPrice)] = MODEL_PRICES) -> ModelPrice? {
+    for entry in table where model.hasPrefix(entry.prefix) {
+        // Only Astra and Sol require a family boundary before a suffix.
+        if model == entry.prefix || codexFamilyVersion(entry.prefix) == nil || model.hasPrefix(entry.prefix + "-") {
+            return entry.price
+        }
+    }
     guard let family = codexFamilyVersion(model)?.family else { return nil }
     var newest: [Int] = []
     var price: ModelPrice?
-    for entry in MODEL_PRICES {
+    for entry in table {
         guard let candidate = codexFamilyVersion(entry.prefix), candidate.family == family,
               newest.lexicographicallyPrecedes(candidate.version) else { continue }
         newest = candidate.version
@@ -1445,19 +1450,26 @@ func advancedProduct(_ d: LimitData, product: String, index: UsageIndex, acct: S
     }
     let top = spend.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
         .prefix(3).map { $0.key }
+    // Allow for rounding when separately summed family and day costs give exactly 3%.
+    let minimumShare = 0.03 - 1e-12
     var visible = Set<String>()
     var hasOther = false
     let stacked: [StackedDay] = zip(last7, dailySpend).map { dd, totals in
         var parts: [(model: String, usd: Double)] = []
         var other = 0.0
-        for r in dd.byModel where r.usd > 0 {
+        for r in dd.byModel where r.usd != 0 {
+            // Keep negative counters from damaged logs in the day's signed remainder.
+            if r.usd < 0 { other += r.usd; continue }
             let family = advModelFamily(r.model, product: product).name
-            if top.contains(family), dd.usd > 0, totals[family, default: 0] / dd.usd >= 0.03 {
+            if top.contains(family), dd.usd > 0, totals[family, default: 0] / dd.usd >= minimumShare {
                 parts.append((r.model, r.usd))
                 visible.insert(family)
             } else { other += r.usd }
         }
-        if other > 0 { parts.append(("other", other)); hasOther = true }
+        if other != 0 {
+            parts.append(("other", other))
+            if other > 0 { hasOther = true }
+        }
         let wd = remoteRenderCalendar().component(.weekday, from: dayKeyFormatter.date(from: dd.day) ?? remoteRenderNow())
         return StackedDay(day: dd.day, weekday: wd == 1 ? 7 : wd - 1, usd: dd.usd, turns: dd.turns,
                           parts: parts, isToday: dd.day == todayKey)
@@ -6808,7 +6820,8 @@ private func drawAdvancedBody(_ ctx: CGContext, size: CGSize, claude: LimitData,
                 let h = max(2, 28 * CGFloat(day.usd / maxUsd))
                 // merge parts into colour families, biggest at the bottom
                 var fam: [(String, NSColor, Double)] = []
-                for part in day.parts {
+                // A negative remainder balances the day but has no drawable area.
+                for part in day.parts where part.usd > 0 {
                     let f = advModelFamily(part.model, product: hp)
                     if let j = fam.firstIndex(where: { $0.0 == f.name }) { fam[j].2 += part.usd } else { fam.append((f.name, f.color, part.usd)) }
                 }
@@ -6818,7 +6831,10 @@ private func drawAdvancedBody(_ ctx: CGContext, size: CGSize, claude: LimitData,
                 ctx.addPath(CGPath(roundedRect: rectTL(bx, gy + 40 - h, 18, h), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)); ctx.clip()
                 for f in fam {
                     let sh = max(0.6, h * CGFloat(f.2 / day.usd))
-                    ctx.setFillColor(cg(f.1)); ctx.fill(rectTL(bx, top - sh, 18, sh)); top -= sh
+                    let rect = rectTL(bx, top - sh, 18, sh)
+                    ctx.setFillColor(cg(f.1)); ctx.fill(rect)
+                    record?(AdvancedDrawElement(id: "bar:\(hp):\(day.day):\(f.0)", rect: rect))
+                    top -= sh
                     if families[f.0] == nil { families[f.0] = f.1; familyOrder.append(f.0) }
                 }
                 ctx.restoreGState()
