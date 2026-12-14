@@ -752,12 +752,110 @@ func c3VerifyPreviewManifest(previewDir: URL, files: [String], check: (Bool, Str
     return failures
 }
 
-private func renderK346QuotaPreviews(previewDir: URL, check: (Bool, String) -> Void) {
-    let outputParent = ProcessInfo.processInfo.environment["CCL_PREVIEW_DIR"].flatMap { path in
-        path.isEmpty ? nil : URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
-            .deletingLastPathComponent()
-    } ?? previewDir.deletingLastPathComponent()
-    let directory = outputParent.appendingPathComponent("ccl-k346-previews", isDirectory: true)
+private struct K346WeeklyPanelFixture {
+    let beforeReset = C3_PREVIEW_NOW
+    let empty = LimitData(present: false)
+    var afterReset: Date { beforeReset.addingTimeInterval(120) }
+    var initial: LimitData {
+        LimitData(weekly: 47, weeklyReset: beforeReset.addingTimeInterval(60), asOf: beforeReset, apiFresh: true)
+    }
+    var refreshed: LimitData {
+        LimitData(weekly: 51, weeklyReset: afterReset.addingTimeInterval(86_400), asOf: afterReset, apiFresh: true)
+    }
+
+    func scene<T>(_ data: LimitData, now: Date, count: Int = 1, _ body: () -> T) -> T {
+        let views = (0..<count).map { index -> AccountView in
+            var view = c3PreviewView(identity: index, machines: ["mac"])
+            view.data = data; view.isLocal = true; view.caption = ""; view.historyKey = "l:k346-\(index)"
+            return view
+        }
+        let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+        let frame = RemoteAccountFrame(now: now, sync: sync,
+            allViews: views, visibleViews: views, displayedViews: views)
+        return withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle, body: body)
+    }
+}
+
+func k346WeeklyPanelHeightCheck(_ check: (Bool, String) -> Void) {
+    let fixture = K346WeeklyPanelFixture()
+    let before = fixture.scene(fixture.initial, now: fixture.beforeReset) { panelMainHeight(fixture.initial, fixture.empty) }
+    let expired = fixture.scene(fixture.initial, now: fixture.afterReset) { panelMainHeight(fixture.initial, fixture.empty) }
+    let recovered = fixture.scene(fixture.refreshed, now: fixture.afterReset) { panelMainHeight(fixture.refreshed, fixture.empty) }
+    check([before, expired, recovered] == [302, 317, 302],
+          "K346-37 Simple panel grows at the weekly reset without a response and compacts after a fresh reading")
+}
+
+private func k346OpenPanelChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K346 open Simple panel height")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    var preferences = saved
+    preferences["advanced"] = false
+    preferences["monitor_claude"] = true; preferences["monitor_codex"] = false
+    defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+
+    let controller = PanelController(), window = controller.panel, fixture = K346WeeklyPanelFixture()
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    guard let visible = NSScreen.main?.visibleFrame else {
+        check(false, "K346-39 no screen for the open Simple panel")
+        check(false, "K346-40 no screen for the screen-clamped panel")
+        return
+    }
+    window.setFrame(CGRect(x: visible.minX + 20, y: visible.minY + 20, width: PANEL_W,
+                           height: min(290, visible.height - 24)), display: false)
+    window.orderFrontRegardless()
+    guard window.isVisible, let screen = window.screen else {
+        check(false, "K346-39 the fixture panel is not visible on a screen")
+        check(false, "K346-40 the fixture panel is not visible on a screen")
+        return
+    }
+    let screenFrame = screen.visibleFrame
+    let screenCap = screenFrame.height - 24
+    func heightMatches(_ needed: CGFloat) -> Bool {
+        abs(window.frame.height - min(needed, screenCap)) <= 0.5
+    }
+    func repaintsWithoutResizing() -> Bool {
+        // resizeToContent anchors the bottom at least 8pt above the visible frame.
+        // At 4pt a redundant call moves the panel even when the height is unchanged.
+        var positioned = window.frame
+        positioned.origin.y = screenFrame.minY + 4
+        window.setFrame(positioned, display: false)
+        let before = window.frame
+        guard abs(before.minY - positioned.minY) <= 0.5 else { return false }
+        controller.view.needsDisplay = false
+        controller.refreshContentLayout()
+        return window.frame == before && controller.view.needsDisplay
+    }
+    let before = fixture.scene(fixture.initial, now: fixture.beforeReset) {
+        controller.update(claude: fixture.initial, codex: fixture.empty, interval: 1800, updated: fixture.beforeReset)
+        return heightMatches(302)
+    }
+    let expired = fixture.scene(fixture.initial, now: fixture.afterReset) {
+        controller.refreshContentLayout()
+        return heightMatches(317) && controller.view.claude.asOf == fixture.beforeReset
+    }
+    let recovered = fixture.scene(fixture.refreshed, now: fixture.afterReset) {
+        controller.update(claude: fixture.refreshed, codex: fixture.empty, interval: 1800, updated: fixture.afterReset)
+        return heightMatches(302) && controller.view.claude.asOf == fixture.afterReset
+    }
+    check(before && expired && recovered, "K346-39 open Simple panel resizes on the reset tick and on the next quota update")
+
+    let sameHeight = fixture.scene(fixture.refreshed, now: fixture.afterReset) { repaintsWithoutResizing() }
+    let count = 2 * (Int(ceil(screenFrame.height / 180)) + 1)
+    let clamped = fixture.scene(fixture.refreshed, now: fixture.afterReset, count: count) {
+        let rawHeight = mainPanelHeight(fixture.refreshed, fixture.empty)
+        controller.refreshContentLayout()
+        return rawHeight > screenCap + 0.5 && heightMatches(rawHeight) && repaintsWithoutResizing()
+    }
+    check(sameHeight && clamped, "K346-40 unchanged and screen-clamped panel heights repaint without resizing again")
+}
+
+private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check: (Bool, String) -> Void) {
+    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k346-previews", isDirectory: true)
+    check(directory.deletingLastPathComponent().standardizedFileURL == k345Directory.deletingLastPathComponent().standardizedFileURL,
+          "K346-38 K346 and K345 previews are siblings under the same output base")
     let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
     let defaults = UserDefaults.standard
     let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
@@ -830,8 +928,7 @@ private func renderK346QuotaPreviews(previewDir: URL, check: (Bool, String) -> V
     render("k346-claude-without-session-codex-with-session-simple-ru.png", language: "ru", advanced: false, views: [claudeWeekOnly, codex])
 }
 
-private func renderK345AdvancedPreviews(previewDir: URL, check: (Bool, String) -> Void) {
-    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k345-previews", isDirectory: true)
+private func renderK345AdvancedPreviews(directory: URL, check: (Bool, String) -> Void) {
     let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
     let defaults = UserDefaults.standard
     let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
@@ -1353,8 +1450,10 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             check(historyMoneyRows(subscriptions).first?.monthly.contains("$200") == true, "C5-24 P1 settings selection immediately changes history")
         }
     }
-    renderK345AdvancedPreviews(previewDir: previewDir, check: check)
-    renderK346QuotaPreviews(previewDir: previewDir, check: check)
+    let k345Directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k345-previews", isDirectory: true)
+    renderK345AdvancedPreviews(directory: k345Directory, check: check)
+    renderK346QuotaPreviews(previewDir: previewDir, k345Directory: k345Directory, check: check)
+    k346OpenPanelChecks(check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }

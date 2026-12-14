@@ -1956,37 +1956,90 @@ private func k346CacheRoundTrip(_ data: LimitData) -> LimitData {
 }
 
 private func k346CacheChecks(_ check: C5Check, old: LimitData, success: LimitData, failure: LimitData) {
-    let localId = "k346-claude", disk = k346CacheRoundTrip(old)
-    var agedDisk = disk; agedDisk.asOf = C5_NOW.addingTimeInterval(-5 * 3600)
-    let failedFirst = readerQuotaCompletion(failure, previous: LimitData(present: false),
-        previousId: nil, readingId: localId, cached: agedDisk).data
-    let warning = simpleCardStatus(k346View(failedFirst), now: C5_NOW, language: "en")
-    check(disk.session == 23 && failedFirst.session == 23 && failedFirst.sessionReset == old.sessionReset
-          && failedFirst.asOf == agedDisk.asOf && failedFirst.weekly == old.weekly && isStale(failedFirst, C5_NOW)
-          && failedFirst.fromCache && failedFirst.pollFailed && !failedFirst.apiFresh
-          && failedFirst.error == "HTTP 503" && warning.showsSnapshotWarning && warning.feedback.action == .retry
-          && remoteAdvancedMetrics(k346View(failedFirst)).contains("session"),
-          "K346-08 failure before replacement keeps the cached session and its warning")
-    let selected = readerQuotaCompletion(success, previous: failedFirst,
-        previousId: localId, readingId: localId, cached: disk)
-    check(selected.id == localId && selected.data.apiFresh && !selected.data.fromCache
-          && selected.data.asOf == C5_NOW && selected.data.weekly == 47 && selected.data.scoped?.percent == 55
-          && k346WithoutSession(selected.data),
-          "K346-09 fresh weekly and Fable replace the session from memory and disk")
-    let updatedDisk = k346CacheRoundTrip(selected.data)
-    let failedAfter = readerQuotaCompletion(failure, previous: selected.data,
-        previousId: selected.id, readingId: localId, cached: updatedDisk).data
-    check(failedAfter.fromCache && failedAfter.pollFailed && failedAfter.error == "HTTP 503"
-          && failedAfter.asOf == C5_NOW && failedAfter.weekly == 47 && failedAfter.scoped?.percent == 55
-          && k346WithoutSession(failedAfter),
-          "K346-10 failure after replacement keeps the weekly and Fable without resurrecting the session")
-    let afterRestart = readerQuotaCompletion(failure, previous: LimitData(present: false),
-        previousId: nil, readingId: localId, cached: updatedDisk).data
-    check(updatedDisk.fromCache && updatedDisk.asOf == C5_NOW && updatedDisk.weekly == 47
-          && updatedDisk.scoped?.percent == 55 && k346WithoutSession(updatedDisk)
-          && afterRestart.fromCache && afterRestart.pollFailed && afterRestart.weekly == 47
-          && k346WithoutSession(afterRestart),
-          "K346-11 restart from replacement cache and another failure keep the session absent")
+    let localId = "k346-claude", codexId = "k346-codex", empty = LimitData(present: false)
+    var aged = old
+    aged.asOf = C5_NOW.addingTimeInterval(-5 * 3600)
+    aged.sessionReset = C5_NOW.addingTimeInterval(-1)
+    aged.weekly = 41
+    var claudeEntry = ld2dict(aged); claudeEntry["accountId"] = localId
+    var codexEntry = ld2dict(LimitData(session: 31, weekly: 64, resetCredits: 2, asOf: aged.asOf))
+    codexEntry["accountId"] = codexId
+
+    func matchesFreshWeek(_ data: LimitData) -> Bool {
+        data.asOf == C5_NOW && data.weekly == 47 && data.weeklyReset == success.weeklyReset
+            && data.scoped?.name == "Fable" && data.scoped?.percent == 55 && k346WithoutSession(data)
+    }
+    func matchesFreshCache(_ cache: [String: Any]) -> Bool {
+        guard let claude = cache["claude"] as? [String: Any], let codex = cache["codex"] as? [String: Any] else { return false }
+        return ["session", "sReset", "sessionReported"].allSatisfy { claude[$0] == nil }
+            && matchesFreshWeek(dict2ld(claude)) && NSDictionary(dictionary: codex).isEqual(to: codexEntry)
+    }
+
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-cache-" + UUID().uuidString, isDirectory: true)
+    let url = directory.appendingPathComponent("cache.json"), path = url.path
+    var results: [(Bool, String)] = []
+    do {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: directory) }
+        let seed = try JSONSerialization.data(withJSONObject: ["claude": claudeEntry, "codex": codexEntry])
+        try seed.write(to: url)
+
+        let failedFirst = cacheQuotaCompletion("claude", response: failure, previous: empty,
+            previousId: nil, readingId: localId, path: path).data
+        let warning = simpleCardStatus(k346View(failedFirst), now: C5_NOW, language: "en")
+        let bytesAfterFirstFailure = try Data(contentsOf: url)
+        results.append((failedFirst.session == 23 && failedFirst.sessionReset == aged.sessionReset
+            && failedFirst.asOf == aged.asOf && failedFirst.weekly == 41 && isStale(failedFirst, C5_NOW)
+            && failedFirst.fromCache && failedFirst.pollFailed && !failedFirst.apiFresh
+            && failedFirst.error == "HTTP 503" && warning.showsSnapshotWarning && warning.feedback.action == .retry
+            && remoteAdvancedMetrics(k346View(failedFirst)).contains("session") && bytesAfterFirstFailure == seed,
+            "K346-08 failure before replacement keeps the old disk snapshot and its warning"))
+        let selected = cacheQuotaCompletion("claude", response: success, previous: failedFirst,
+            previousId: localId, readingId: localId, path: path)
+        let updatedCache = loadQuotaCache(path: path) ?? [:]
+        let updatedBytes = try Data(contentsOf: url)
+        results.append((selected.id == localId && selected.data.apiFresh && !selected.data.fromCache
+            && matchesFreshWeek(selected.data) && matchesFreshCache(updatedCache),
+            "K346-09 live cache writer replaces the entire Claude snapshot and preserves the Codex entry"))
+        let failedAfter = cacheQuotaCompletion("claude", response: failure, previous: selected.data,
+            previousId: selected.id, readingId: localId, path: path).data
+        let bytesAfterFailure = try Data(contentsOf: url)
+        results.append((failedAfter.fromCache && failedAfter.pollFailed && failedAfter.error == "HTTP 503"
+            && matchesFreshWeek(failedAfter) && bytesAfterFailure == updatedBytes,
+            "K346-10 failure after replacement neither restores the session nor rewrites the cache"))
+        let restarted = ReaderLocalSnapshot()
+        let restored = restarted.restore(cache: loadQuotaCache(path: path) ?? [:])
+        let restoredIds = restarted.snapshot().ids
+        let afterRestart = cacheQuotaCompletion("claude", response: failure, previous: restored.0,
+            previousId: restoredIds["claude"], readingId: localId, path: path).data
+        results.append((restored.0.fromCache && restored.1.session == 31 && restored.1.weekly == 64
+            && restoredIds == ["claude": localId, "codex": codexId] && matchesFreshWeek(restored.0)
+            && afterRestart.fromCache && afterRestart.pollFailed && afterRestart.error == "HTTP 503"
+            && matchesFreshWeek(afterRestart),
+            "K346-11 real startup restore and next failed poll keep the new snapshot without a session"))
+
+        // The preview path uses applyCache with the same on-disk format.
+        try seed.write(to: url)
+        var claude = failure, codex = empty
+        applyCache(&claude, &codex, path: path)
+        let usedOld = claude.fromCache && claude.pollFailed && claude.session == 23 && claude.asOf == aged.asOf
+        claude = success
+        applyCache(&claude, &codex, path: path)
+        let appliedCache = loadQuotaCache(path: path) ?? [:]
+        claude = failure
+        codex = LimitData()
+        applyCache(&claude, &codex, path: path)
+        results.append((usedOld && matchesFreshCache(appliedCache)
+            && claude.fromCache && claude.pollFailed && matchesFreshWeek(claude)
+            && codex.fromCache && codex.session == 31 && codex.weekly == 64 && codex.resetCredits == 2,
+            "K346-34 applyCache replaces the Claude entry and falls back to the latest on-disk data"))
+        try fm.removeItem(at: directory)
+    } catch {
+        check(false, "K346-09 isolated cache fixture I/O failed: " + error.localizedDescription)
+        return
+    }
+    for (ok, message) in results { check(ok, message) }
 }
 
 private func k346HistoryChecks(_ check: C5Check, old: LimitData, weekly: LimitData,
@@ -2110,6 +2163,50 @@ private func k346GistChecks(_ check: C5Check, old: LimitData, reported: LimitDat
           && presented.data.weekly == nil && presented.data.scoped == nil,
           "K346-30 signing out of sync clears the remote session flag along with quota values")
     k346HistoryChecks(check, old: old, weekly: weekly, peer: newer, label: label)
+}
+
+private func k346PeerSessionGap(_ check: C5Check, old: LimitData) {
+    let start = C5_NOW.addingTimeInterval(-600)
+    var first = old; first.asOf = start; first.scoped = nil
+    var gap = first; gap.asOf = start.addingTimeInterval(540); gap.session = nil; gap.sessionReset = nil
+    var returned = first; returned.asOf = start.addingTimeInterval(600); returned.session = 60
+    let label = "3460000000000001"
+    var activity = RemoteAutoActivity(), poll = AutoPollState(interval: 3600)
+    let firstWoke = activity.observe(product: "claude", label: label, data: first,
+        state: &poll, now: start.timeIntervalSince1970)
+    let gapWoke = activity.observe(product: "claude", label: label, data: gap,
+        state: &poll, now: start.timeIntervalSince1970 + 540)
+    let returnedWoke = activity.observe(product: "claude", label: label, data: returned,
+        state: &poll, now: start.timeIntervalSince1970 + 600)
+
+    var continuous = RemoteAutoActivity(), control = AutoPollState(interval: 3600)
+    continuous.observe(product: "claude", label: label, data: first,
+        state: &control, now: start.timeIntervalSince1970)
+    let continuousWoke = continuous.observe(product: "claude", label: label, data: returned,
+        state: &control, now: start.timeIntervalSince1970 + 600)
+    check(first.session == 23 && first.weekly == 47 && first.sessionReset != nil
+          && !firstWoke && !gapWoke && !returnedWoke && poll.interval == 3600
+          && continuousWoke && control.interval == 900,
+          "K346-35 peer Auto forgets the old session across a weekly-only reading")
+}
+
+private func k346TimerWiring(_ check: C5Check) {
+    // The timer is installed by live launch, which also starts polling. Inspect its
+    // call site in the repository and exercise the callback itself in the AppKit tail.
+    guard let fixtures = remoteLimitsFixturesDir(),
+          let source = try? String(contentsOfFile: fixtures + "/../../Sources/LimitsMonitor.swift", encoding: .utf8)
+    else {
+        print("SKIP K346-36 repository source unavailable for display timer wiring check")
+        return
+    }
+    let timer = #"let\s+displayTimer\s*=\s*Timer\s*\(\s*timeInterval:\s*1\s*,\s*repeats:\s*true\s*\)"#
+    let callback = #"(?m)^\h*self\.panelCtrl\.refreshContentLayout\(\)\h*$"#
+    let callsLayout = source.range(of: timer, options: .regularExpression).flatMap { start in
+        source.range(of: "RunLoop.main.add(displayTimer", range: start.upperBound..<source.endIndex).map { end in
+            source[start.upperBound..<end.lowerBound].range(of: callback, options: .regularExpression) != nil
+        }
+    } ?? false
+    check(callsLayout, "K346-36 the one-second display timer refreshes content layout")
 }
 
 private func k346PresentationChecks(_ check: C5Check, weekly: LimitData, old: LimitData) {
@@ -2294,7 +2391,10 @@ private func k346ClaudeSessions(_ check: C5Check) {
         at: now.addingTimeInterval(-600))
     k346CacheChecks(check, old: old, success: weekly, failure: fetch([:], status: 503))
     k346GistChecks(check, old: old, reported: reported, weekly: weekly, defaults: defaults)
+    k346PeerSessionGap(check, old: old)
     k346PresentationChecks(check, weekly: weekly, old: old)
+    k346TimerWiring(check)
+    k346WeeklyPanelHeightCheck(check)
 }
 
 private func c5C524(_ check: C5Check) {
