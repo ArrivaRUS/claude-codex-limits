@@ -843,6 +843,7 @@ private extension RemoteLimitsWire {
     static func limitData(_ account: RemoteAccount, onto original: LimitData) -> LimitData {
         var data = original
         data.session = account.windows?.session?.pct; data.sessionReset = account.windows?.session?.resetAt
+        data.sessionReportedWithoutUsage = false
         data.weekly = account.windows?.weekly?.pct; data.weeklyReset = account.windows?.weekly?.resetAt
         data.scoped = nil
         if let model = account.models?.max(by: { $0.pct < $1.pct }) {
@@ -1376,7 +1377,8 @@ func remoteCardPresentation(_ view: AccountView, sync: ReaderSyncState, language
         }
     }
     let tooltip = lines.filter { !$0.isEmpty }.joined(separator: "\n")
-    let reset = view.data.sessionReset.map { $0 <= now ? t("окно сброшено", "window reset") : time($0) } ?? "—"
+    let sessionReset = limitShowsSessionRow(product: view.product, data: view.data) ? view.data.sessionReset : nil
+    let reset = sessionReset.map { $0 <= now ? t("окно сброшено", "window reset") : time($0) } ?? "—"
     return RemoteCardPresentation(simpleTitle: simple, advancedTitle: custom ? caption : product, planBadge: plan,
         machineSuffix: custom || plainLocal || tags.isEmpty ? "" : "· " + tags, sourceLine: line1,
         statusLine: line2, statusTone: line2.isEmpty ? "none" : (tone == "none" ? "textMid" : tone), advancedBadge: badge,

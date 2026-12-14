@@ -49,6 +49,9 @@ struct LimitData {
     var failureKind: String? = nil
     var httpStatus: Int? = nil
     var source: RemoteSource? = nil
+    // Anthropic can report a structured session window without a percentage.
+    var sessionReportedWithoutUsage = false
+    var hasSessionWindow: Bool { session != nil || sessionReportedWithoutUsage }
 }
 
 /// Snapshot fields and their original asOf travel together; failures/auth belong to this attempt.

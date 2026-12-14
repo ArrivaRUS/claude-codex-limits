@@ -120,30 +120,46 @@ func remoteVisibleSourceLine(_ card: RemoteCardPresentation, advanced: Bool) -> 
 }
 
 // C3-B value models. No preferences, singleton history, AppKit, or runtime effects.
-// A reserved second header line keeps every Simple card at the same height.
+// Every Simple card reserves its second header line.
 let REMOTE_SIMPLE_HEADER_EXTRA = 13.0
+let REMOTE_SIMPLE_RESET_ROW_HEIGHT = 15.0
 struct RemoteSimplePanelHeights {
-    var rows: Int
+    var cardCompactions: [Double]
     var scopedExtra: Double
     var headerExtra: Double
     var footerHeight: Double
+    var rows: Int { (cardCompactions.count + 1) / 2 }
     var baseCardHeight: Double { 152 }
     var baseWindowHeight: Double { 286 }
     var rowGap: Double { 12 }
     var cardHeight: Double { baseCardHeight + scopedExtra + headerExtra + footerHeight }
+    // A grid row advances by the height of its taller card.
+    var rowCompactions: [Double] {
+        stride(from: 0, to: cardCompactions.count, by: 2).map { i in
+            cardCompactions[i..<min(i + 2, cardCompactions.count)].min() ?? 0
+        }
+    }
     // The first row's reserved header/footer remain explicit; following rows
     // contribute their whole card, including those same components.
     var windowBaselineHeight: Double {
         baseWindowHeight + scopedExtra + Double(max(0, rows - 1)) * (cardHeight + rowGap)
+            - rowCompactions.reduce(0, +)
     }
     var windowHeight: Double { windowBaselineHeight + headerExtra + footerHeight }
 }
 func remoteSimplePanelHeights(views: [AccountView], now: Date) -> RemoteSimplePanelHeights {
-    let visible = views
-    return RemoteSimplePanelHeights(rows: (visible.count + 1) / 2,
-        scopedExtra: visible.contains { remoteSimpleShowsScopedRow($0, now: now) } ? 15 : 0,
-        headerExtra: visible.isEmpty ? 0 : REMOTE_SIMPLE_HEADER_EXTRA,
-        footerHeight: visible.isEmpty ? 0 : remoteQuotaFooterHeight(advanced: false))
+    let cardCompactions = views.map { view -> Double in
+        guard view.data.present, quotaHasReadings(view.data),
+              !limitShowsSessionRow(product: view.product, data: view.data) else { return 0 }
+        if view.isLocal {
+            guard view.data.auth == .ok, !remoteSimpleShowsSnapshotWarning(view, now: now) else { return 0 }
+        } else if view.state == .signedOut { return 0 }
+        return REMOTE_SIMPLE_RESET_ROW_HEIGHT
+    }
+    return RemoteSimplePanelHeights(cardCompactions: cardCompactions,
+        scopedExtra: views.contains { remoteSimpleShowsScopedRow($0, now: now) } ? REMOTE_SIMPLE_RESET_ROW_HEIGHT : 0,
+        headerExtra: views.isEmpty ? 0 : REMOTE_SIMPLE_HEADER_EXTRA,
+        footerHeight: views.isEmpty ? 0 : remoteQuotaFooterHeight(advanced: false))
 }
 struct RemotePanelLayout {
     var cards: [CGRect]
@@ -159,11 +175,14 @@ func remoteSimplePanelLayout(views: [AccountView], now: Date) -> RemotePanelLayo
         return RemotePanelLayout(cards: [], intervalRect: CGRect(x: 16, y: 224, width: 328, height: 24),
             authorRect: CGRect(x: 16, y: 265, width: 328, height: 16), windowHeight: heights.windowHeight)
     }
-    let cardH = heights.cardHeight, height = heights.windowHeight
+    let cardH = heights.cardHeight, height = heights.windowHeight, rowCompactions = heights.rowCompactions
+    var top = 58.0
     let cards = visible.indices.map { i -> CGRect in
         let wide = visible.count == 1 || (visible.count % 2 == 1 && i == visible.count - 1)
-        return CGRect(x: wide || i % 2 == 0 ? 16 : 186,
-                      y: 58 + Double(i / 2) * (cardH + heights.rowGap), width: wide ? 328 : 158, height: cardH)
+        let card = CGRect(x: wide || i % 2 == 0 ? 16 : 186, y: top,
+                          width: wide ? 328 : 158, height: cardH - heights.cardCompactions[i])
+        if i % 2 == 1 { top += cardH - rowCompactions[i / 2] + heights.rowGap }
+        return card
     }
     return RemotePanelLayout(cards: cards, intervalRect: CGRect(x: 16, y: height - 62, width: 328, height: 24),
         authorRect: CGRect(x: 16, y: height - 21, width: 328, height: 16), windowHeight: height)
@@ -173,16 +192,12 @@ func remoteAdvancedCardHeight(rowHeights: [Double], noticeHeight: Double, footer
     38 + rowHeights.reduce(0, +) + Double(max(0, rowHeights.count - 1)) + noticeHeight + footerHeight
 }
 
-// Shared by the Foundation-only geometry and the real Advanced rows. History can
-// change recent-rate text, but cannot change the row kind or its measured height.
-// 3.4.1 (owner 2026-11-02), as linux/ccl/limits.py paced_limits: Claude always
-// keeps its session row; Codex shows one only while the service reports a
-// session value, so a returning 5-hour window brings the row back by itself.
-func limitShowsSessionRow(product: String, session: Double?) -> Bool {
-    product == "claude" || session != nil
+// Both providers show reported sessions. Keep Claude's placeholder before any reading.
+func limitShowsSessionRow(product: String, data: LimitData) -> Bool {
+    data.hasSessionWindow || (product == "claude" && !quotaHasReadings(data))
 }
 func remoteAdvancedMetrics(_ view: AccountView) -> [String] {
-    (limitShowsSessionRow(product: view.product, session: view.data.session) ? ["session"] : [])
+    (limitShowsSessionRow(product: view.product, data: view.data) ? ["session"] : [])
         + (view.data.scoped != nil ? ["scoped"] : []) + ["weekly"]
 }
 func remoteAdvancedRowHeight(_ kind: AdvRowKind) -> Double {
@@ -475,6 +490,10 @@ func remoteAccountIsHidden(_ view: AccountView, hidden: Set<String>) -> Bool {
 }
 func remoteAccountID(_ view: AccountView) -> String { view.product + "|" + view.historyKey }
 
+func remoteSimpleShowsSnapshotWarning(_ view: AccountView, now: Date) -> Bool {
+    view.isLocal && (limitCanFix(remote: view) || isStale(view.data, now) || limitPollFailed(view.data))
+}
+
 func remoteSimpleShowsScopedRow(_ view: AccountView, now: Date) -> Bool {
     let data = view.data
     return data.present && data.scoped != nil
@@ -493,6 +512,7 @@ func remotePresentationView(_ raw: AccountView, sync: ReaderSyncState, now: Date
     }
     if view.state == .signedOut {
         view.data.session = nil; view.data.sessionReset = nil
+        view.data.sessionReportedWithoutUsage = false
         view.data.weekly = nil; view.data.weeklyReset = nil; view.data.scoped = nil
         view.data.asOf = nil; view.data.resetCredits = nil
     }

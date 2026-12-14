@@ -555,6 +555,7 @@ func fetchClaude(readPermit: QuotaKeychainReadPermit? = nil, io: ClaudeQuotaIO =
         for e in limits where e["kind"] as? String == "session" {
             if d.session == nil { d.session = pct(e) }
             if d.sessionReset == nil { d.sessionReset = reset(e) }
+            d.sessionReportedWithoutUsage = d.session == nil
         }
         for e in limits where e["kind"] as? String == "weekly_all" {
             if d.weekly == nil { d.weekly = pct(e) }
@@ -575,6 +576,7 @@ func fetchClaude(readPermit: QuotaKeychainReadPermit? = nil, io: ClaudeQuotaIO =
         }
     }
     guard d.session != nil || d.weekly != nil || d.scoped != nil else { d.error = "invalid usage response"; return d }
+    if !d.hasSessionWindow { d.sessionReset = nil }
     d.asOf = io.now(); d.apiFresh = true
     return d
 }
@@ -789,6 +791,7 @@ func fetchCodex(live: Bool) -> LimitData {
 func ld2dict(_ d: LimitData) -> [String: Any] {
     var m = [String: Any]()
     if let v = d.session { m["session"] = v }
+    if d.sessionReportedWithoutUsage { m["sessionReported"] = true }
     if let v = d.weekly { m["weekly"] = v }
     if let v = d.sessionReset { m["sReset"] = v.timeIntervalSince1970 }
     if let v = d.weeklyReset { m["wReset"] = v.timeIntervalSince1970 }
@@ -807,6 +810,7 @@ func ld2dict(_ d: LimitData) -> [String: Any] {
 func dict2ld(_ m: [String: Any]) -> LimitData {
     var d = LimitData()
     d.session = m["session"] as? Double
+    d.sessionReportedWithoutUsage = m["sessionReported"] as? Bool ?? false
     d.weekly = m["weekly"] as? Double
     if let v = m["sReset"] as? Double { d.sessionReset = Date(timeIntervalSince1970: v) }
     if let v = m["wReset"] as? Double { d.weeklyReset = Date(timeIntervalSince1970: v) }
@@ -1539,9 +1543,7 @@ func pacedLimits(_ d: LimitData, product: String, acct: String? = nil, now: Date
     let historyKey = acct ?? (REMOTE_RENDER_ISOLATED ? "l:preview" : localHistoryKey(product))
     let paceNow: Date? = d.source == nil ? nil : now
     var out: [PacedLimit] = []
-    // Claude always keeps the session row; Codex only while the service reports a
-    // session value (owner 2026-11-02, 3.4.1; same rule as linux paced_limits).
-    if limitShowsSessionRow(product: product, session: d.session) {
+    if limitShowsSessionRow(product: product, data: d) {
         out.append(PacedLimit(id: "session", name: tr("Сессия · 5 ч", "Session · 5 h"),
                               pace: snapshotWindowPace(used: d.session, reset: d.sessionReset, windowH: 5,
                                                asOf: d.asOf, recentRate: d.asOf.flatMap { h?.recentRate(product, acct: historyKey, metric: { $0.session }, minutes: 60, now: $0) }, now: paceNow), color: 0, used: d.session))
@@ -5631,8 +5633,7 @@ struct SimpleCardStatus {
     var showsResetRows: Bool { !showsSnapshotWarning }
 }
 func simpleCardStatus(_ view: AccountView, now: Date, language: String? = nil) -> SimpleCardStatus {
-    SimpleCardStatus(showsSnapshotWarning: view.isLocal && (limitCanFix(remote: view)
-        || isStale(view.data, now) || limitPollFailed(view.data)),
+    SimpleCardStatus(showsSnapshotWarning: remoteSimpleShowsSnapshotWarning(view, now: now),
         feedback: quotaFeedback(view.data, now: now.timeIntervalSince1970, language: language))
 }
 func quotaTimestamp(_ value: Double?) -> String {
@@ -5996,9 +5997,7 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
         let stale = isStale(d, now)
         let sCol = metricIsStale(d, metric: "session", now: now) ? gray(1, 0.3) : metricColor(blue, d.session)
         let wCol = metricIsStale(d, metric: "weekly", now: now) ? gray(1, 0.3) : metricColor(purple, d.weekly)
-        // 3.4.1 (owner 2026-11-02): Codex without a reported session value gets one
-        // week ring and no "Session" row — the same single-ring card as linux panel.py.
-        let showsSession = limitShowsSessionRow(product: product, session: input.session)
+        let showsSession = limitShowsSessionRow(product: product, data: input)
         let wTxt = d.weekly == nil ? "—" : numText(d.weekly) + "%"
         if showsSession {
             gauge(cx: cx, cyTop: cyTop, r: 38, th: 6, pct: d.weekly, color: wCol)
@@ -6036,7 +6035,7 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
         } else if (!stale || remote), let s = d.scoped {
             pill(nil, numText(s.percent) + "%", scopedCol, tinted: true)
         }
-        let l1 = bodyTop + 124, l2 = bodyTop + 139
+        let l1 = bodyTop + 124, l2 = l1 + CGFloat(REMOTE_SIMPLE_RESET_ROW_HEIGHT)
         let weekTop = showsSession ? l2 : l1
         let status = view.map { simpleCardStatus($0, now: now) }
         if status?.showsSnapshotWarning ?? (!remote && (canFix || stale || limitPollFailed(d))) {
@@ -9826,16 +9825,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             remoteAutoActivity.invalidate(products: Set(sampleProducts.filter { previousIds[$0] != readingIds[$0] }))
         }
         readerLocalSnapshot.update(local: (claude, codex), ids: readingIds, identityProducts: sampleProducts)
-        applyTrayImage(claude, codex)
+        let frame = applyTrayImage(claude, codex)
         if sampleProducts.contains("claude") { UsageHistory.shared.record(claude, product: "claude", acct: localHistoryKey("claude")) }
         if sampleProducts.contains("codex") { UsageHistory.shared.record(codex, product: "codex", acct: localHistoryKey("codex")) }
         let updated = [claude.asOf, codex.asOf].compactMap { $0 }.max()
         panelCtrl.update(claude: claude, codex: codex, interval: interval, updated: updated)
-        if !sampleProducts.isEmpty { checkAlarms(claude, codex) }
+        if !sampleProducts.isEmpty { checkAlarms(claude, codex, views: frame.allViews) }
     }
 
     /// (Re)build just the menu-bar image — used by render() and by the update badge refresh.
-    func applyTrayImage(_ claude: LimitData, _ codex: LimitData) {
+    @discardableResult
+    func applyTrayImage(_ claude: LimitData, _ codex: LimitData) -> RemoteAccountFrame {
         let frame = captureAccountFrame(claude, codex, now: Date())
         migrateProductSubscriptionPrices(frame.subscriptions ?? [])
         let previousFrame = REMOTE_ACCOUNT_FRAME
@@ -9851,6 +9851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             btn.image = img
             btn.title = ""
         }
+        return frame
     }
 
     // MARK: Reset sounds
@@ -9863,8 +9864,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Fires chimes on window rollover (reset) and a sad sound when a limit is first reached.
-    func checkAlarms(_ claude: LimitData, _ codex: LimitData) {
+    func checkAlarms(_ claude: LimitData, _ codex: LimitData, views: [AccountView]) {
         let d = UserDefaults.standard
+        func sessionReading(_ local: LimitData, product: String) -> (used: Double?, reset: Date?) {
+            // The selected snapshot can supersede the local session with a weekly-only peer reading.
+            let selected = views.first { $0.isLocal && $0.product == product }?.data ?? local
+            guard selected.hasSessionWindow else { return (nil, nil) }
+            return (local.session, local.sessionReset)
+        }
+        let claudeSession = sessionReading(claude, product: "claude")
+        let codexSession = sessionReading(codex, product: "codex")
         // A reset is the moment a window rolls over — NOT merely "usage is 0". We require all of:
         //   • resets_at jumped forward (a new window boundary appeared),
         //   • we had actually used something in the old window (oldUsed > 0),
@@ -9872,8 +9881,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // So sitting at a constant level (including 0% while idle) never chimes, a slowly
         // creeping resets_at can't false-fire, and a genuine rollover chimes exactly once.
         var resetWins: [(rkey: String, ukey: String, date: Date?, used: Double?, is5h: Bool)] = [
-            ("rst_c5", "use_c5", claude.sessionReset, claude.session, true),
-            ("rst_x5", "use_x5", codex.sessionReset,  codex.session,  true),
+            ("rst_c5", "use_c5", claudeSession.reset, claudeSession.used, true),
+            ("rst_x5", "use_x5", codexSession.reset,  codexSession.used,  true),
             ("rst_c7", "use_c7", claude.weeklyReset,  claude.weekly,  false),
             ("rst_x7", "use_x7", codex.weeklyReset,   codex.weekly,   false),
         ]
@@ -9906,7 +9915,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // re-alerts a state already recorded as reached. Crucially it does NOT depend on the
         // in-memory `soundBaseline`, so a restart can't silently swallow the alert.
         var reachWins: [(key: String, used: Double?)] = [
-            ("rch_c5", claude.session), ("rch_x5", codex.session),
+            ("rch_c5", claudeSession.used), ("rch_x5", codexSession.used),
             ("rch_c7", claude.weekly), ("rch_x7", codex.weekly),
         ]
         // ...including a per-model weekly limit, which is the one you actually hit first
