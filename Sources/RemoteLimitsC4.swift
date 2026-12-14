@@ -579,7 +579,7 @@ final class C4TickController {
 
 func c4CacheQuotaCompletion(product: String, response: LimitData, previous: LimitData, previousId: String?, readingId: String?,
                             path: String) -> (data: LimitData, id: String?) {
-    var cache = (FileManager.default.contents(atPath: path).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
+    var cache = loadQuotaCache(path: path) ?? [:]
     let old = cache[product] as? [String: Any]
     let samePrevious = readingId != nil && previousId == readingId
     let sameCache = readingId != nil && old?["accountId"] as? String == readingId

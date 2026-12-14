@@ -762,9 +762,7 @@ func codexUsageLive(io supplied: CodexCredentialIO? = nil) -> LimitData {
 }
 
 func loadCodexCache() -> LimitData? {
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: CACHE_PATH)),
-          let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          let cm = j["codex"] as? [String: Any] else { return nil }
+    guard let cm = loadQuotaCache()?["codex"] as? [String: Any] else { return nil }
     return dict2ld(cm)
 }
 
@@ -787,6 +785,11 @@ func fetchCodex(live: Bool) -> LimitData {
 }
 
 // MARK: - Cache
+
+func loadQuotaCache(path: String = CACHE_PATH) -> [String: Any]? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+    return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+}
 
 func ld2dict(_ d: LimitData) -> [String: Any] {
     var m = [String: Any]()
@@ -827,10 +830,8 @@ func dict2ld(_ m: [String: Any]) -> LimitData {
     return d
 }
 
-func applyCache(_ claude: inout LimitData, _ codex: inout LimitData) {
-    var cache: [String: Any] = [:]
-    if let cd = try? Data(contentsOf: URL(fileURLWithPath: CACHE_PATH)),
-       let cj = (try? JSONSerialization.jsonObject(with: cd)) as? [String: Any] { cache = cj }
+func applyCache(_ claude: inout LimitData, _ codex: inout LimitData, path: String = CACHE_PATH) {
+    var cache = loadQuotaCache(path: path) ?? [:]
     if claude.present, !claude.apiFresh, let cm = cache["claude"] as? [String: Any] {
         claude = quotaSelectSnapshot(claude, previous: dict2ld(cm))
     }
@@ -840,8 +841,25 @@ func applyCache(_ claude: inout LimitData, _ codex: inout LimitData) {
     if claude.present, claude.apiFresh { cache["claude"] = ld2dict(claude) }
     if codex.present, codex.apiFresh { cache["codex"] = ld2dict(codex) }
     if let outD = try? JSONSerialization.data(withJSONObject: cache) {
-        try? outD.write(to: URL(fileURLWithPath: CACHE_PATH))
+        try? outD.write(to: URL(fileURLWithPath: path))
     }
+}
+
+/// Callers serialize quota completions before updating the shared file.
+func cacheQuotaCompletion(_ product: String, response: LimitData, previous: LimitData,
+                          previousId: String?, readingId: String?, path: String = CACHE_PATH) -> (data: LimitData, id: String?) {
+    if product == "codex" {
+        return c4CacheQuotaCompletion(product: product, response: response, previous: previous,
+            previousId: previousId, readingId: readingId, path: path)
+    }
+    var cache = loadQuotaCache(path: path) ?? [:]
+    let selected = readerQuotaCompletion(response, previous: previous, previousId: previousId, readingId: readingId,
+        cached: (cache[product] as? [String: Any]).map(dict2ld))
+    if selected.data.apiFresh {
+        var entry = ld2dict(selected.data); entry["accountId"] = selected.id; cache[product] = entry
+        if let data = try? JSONSerialization.data(withJSONObject: cache) { _ = c4AtomicWrite(data, path: path) }
+    }
+    return selected
 }
 
 // MARK: - Advanced mode: data layer (history samples, local usage logs, pace, money)
@@ -7855,6 +7873,11 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         setMode(.remoteSignIn(copy))
     }
 
+    fileprivate func screenClampedContentHeight(_ height: CGFloat) -> CGFloat {
+        guard let screen = window?.screen ?? NSScreen.main else { return height }
+        return min(height, screen.visibleFrame.height - 24)
+    }
+
     /// Resize the panel (anchored at its top edge) to fit the current mode/state.
     func resizeToContent() {
         var targetH = mainPanelHeight(claude, codex)
@@ -7876,8 +7899,8 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             let screenMax = (window?.screen?.visibleFrame.height ?? 800) - 40
             targetH = min(screenMax, claudeFixHeight(copy))
         }
-        if mode == .main || mode == .settings, let screen = window?.screen ?? NSScreen.main {
-            targetH = min(targetH, screen.visibleFrame.height - 24)
+        if mode == .main || mode == .settings {
+            targetH = screenClampedContentHeight(targetH)
         }
         if let win = window {
             let f = win.frame
@@ -8501,12 +8524,13 @@ final class PanelController {
 
     func update(claude: LimitData, codex: LimitData, interval: TimeInterval, updated: Date?) {
         view.claude = claude; view.codex = codex; view.interval = interval; view.updated = updated
-        guard panel.isVisible else { return }
-        // Opening the panel triggers a refresh, and that refresh can add or drop the per-model
-        // row — i.e. change the height the content needs. The frame was sized for the data at
-        // click time, so without this the taller layout draws past the bottom edge and the
-        // footer line gets clipped. Resize whenever the needed height no longer matches.
-        if view.mode == .main, abs(panel.frame.height - mainPanelHeight(claude, codex)) > 0.5 {
+        if panel.isVisible { refreshContentLayout() }
+    }
+
+    func refreshContentLayout() {
+        // Reset deadlines can change the layout between successful quota responses.
+        if panel.isVisible, view.mode == .main,
+           abs(panel.frame.height - view.screenClampedContentHeight(mainPanelHeight(view.claude, view.codex))) > 0.5 {
             view.resizeToContent()
         } else {
             view.needsDisplay = true
@@ -9396,8 +9420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         UsageHistory.shared.load()
         UsageLogs.shared.load()
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: CACHE_PATH)),
-           let cache = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+        if let cache = loadQuotaCache() {
             let local = readerLocalSnapshot.restore(cache: cache)
             render(local.0, local.1)
         }
@@ -9435,7 +9458,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let displayTimer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if let last = self.last { self.applyTrayImage(last.0, last.1) }
-            if self.panelCtrl.isVisible { self.publishAutoIntervals() }
+            if self.panelCtrl.isVisible {
+                self.publishAutoIntervals()
+                self.panelCtrl.refreshContentLayout()
+            }
         }
         RunLoop.main.add(displayTimer, forMode: .common); refreshDisplayTimer = displayTimer
         doRefresh(live: true, scheduled: true)
@@ -9647,7 +9673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let previous = self.last ?? (LimitData(present: false), LimitData(present: false))
                     let old = product == "claude" ? previous.0 : previous.1
                     // Shared cache is serialized on main, after selection validation, never in workers.
-                    let selected = self.cacheQuotaCompletion(product, response: response, previous: old,
+                    let selected = cacheQuotaCompletion(product, response: response, previous: old,
                         previousId: readerLocalSnapshot.snapshot().ids[product], readingId: readingIds[product])
                     let claude = product == "claude" ? selected.data : previous.0
                     let codex = product == "codex" ? selected.data : previous.1
@@ -9735,7 +9761,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         c4CodexManualPhase = nil
                         if let plan = result.plan { UserDefaults.standard.set(plan, forKey: "codexPlan") }
                     }
-                    let selected = self.cacheQuotaCompletion("codex", response: result, previous: previous.1,
+                    let selected = cacheQuotaCompletion("codex", response: result, previous: previous.1,
                         previousId: readerLocalSnapshot.snapshot().ids["codex"], readingId: localId)
                     self.render(previous.0, selected.data, sampleProducts: ["codex"], readingIds: selected.id.map { ["codex": $0] } ?? [:])
                 }
@@ -9768,24 +9794,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-    }
-
-    private func cacheQuotaCompletion(_ product: String, response: LimitData, previous: LimitData,
-                                      previousId: String?, readingId: String?) -> (data: LimitData, id: String?) {
-        if product == "codex" {
-            return c4CacheQuotaCompletion(product: product, response: response, previous: previous,
-                previousId: previousId, readingId: readingId, path: CACHE_PATH)
-        }
-        var cache: [String: Any] = [:]
-        if let data = FileManager.default.contents(atPath: CACHE_PATH),
-           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] { cache = object }
-        let selected = readerQuotaCompletion(response, previous: previous, previousId: previousId, readingId: readingId,
-            cached: (cache[product] as? [String: Any]).map(dict2ld))
-        if selected.data.apiFresh {
-            var entry = ld2dict(selected.data); entry["accountId"] = selected.id; cache[product] = entry
-            if let data = try? JSONSerialization.data(withJSONObject: cache) { _ = c4AtomicWrite(data, path: CACHE_PATH) }
-        }
-        return selected
     }
 
     @objc func refreshNow() { doRefresh(live: true) }   // user-initiated → live Codex
