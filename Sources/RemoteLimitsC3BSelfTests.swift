@@ -145,7 +145,8 @@ private func c3bC306(_ expect: C3BExpect) {
 }
 
 // Edge vectors use literal expected row/card sizes from UX and the existing
-// Advanced contract: Claude 2 quota rows; Codex session only when reported (3.4.1) + 24pt credits.
+// Advanced contract: both products omit an unreported session after a reading.
+// Codex also has a 24pt credits row.
 // No AdvCard instance: its notice clock is runtime-owned. AdvRow.height itself is
 // a pure value property, so these checks also cover the real draw row adapter.
 private func c3bC306Edges(_ expect: C3BExpect) {
@@ -155,8 +156,8 @@ private func c3bC306Edges(_ expect: C3BExpect) {
     expect(remoteAdvancedMetrics(onlyWeek) == ["weekly"],
            "C3-06 edge: Codex week-only has no blank session metric (3.4.1)")
     var claudeWeekOnly = c3bView(); claudeWeekOnly.data.session = nil; claudeWeekOnly.data.sessionReset = nil
-    expect(remoteAdvancedMetrics(claudeWeekOnly).first == "session",
-           "C3-06 edge: Claude without a session value keeps its session metric")
+    expect(remoteAdvancedMetrics(claudeWeekOnly) == ["weekly"],
+           "C3-06 edge: Claude week-only has no blank session metric (3.4.6)")
     var codexWithSession = onlyWeek; codexWithSession.data.session = 12
     expect(remoteAdvancedMetrics(codexWithSession) == ["session", "weekly"],
            "C3-06 edge: a reported Codex session brings its metric back")

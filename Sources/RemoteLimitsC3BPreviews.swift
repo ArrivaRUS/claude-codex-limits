@@ -752,6 +752,84 @@ func c3VerifyPreviewManifest(previewDir: URL, files: [String], check: (Bool, Str
     return failures
 }
 
+private func renderK346QuotaPreviews(previewDir: URL, check: (Bool, String) -> Void) {
+    let outputParent = ProcessInfo.processInfo.environment["CCL_PREVIEW_DIR"].flatMap { path in
+        path.isEmpty ? nil : URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+            .deletingLastPathComponent()
+    } ?? previewDir.deletingLastPathComponent()
+    let directory = outputParent.appendingPathComponent("ccl-k346-previews", isDirectory: true)
+    let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+
+    let now = C3_PREVIEW_NOW, empty = LimitData(present: false)
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    var claude = c3PreviewView()
+    claude.data.session = 23; claude.data.weekly = 47; claude.data.scoped?.percent = 55
+    var claudeWeekOnly = claude
+    claudeWeekOnly.data.session = nil; claudeWeekOnly.data.sessionReset = nil
+    var codex = c3PreviewView(product: "codex", identity: 2, machines: ["mac"])
+    codex.isLocal = true; codex.caption = ""; codex.data.source = nil; codex.data.session = 23
+
+    func render(_ name: String, language: String, advanced: Bool, views: [AccountView]) {
+        AppKitSelfTestWatchdog.shared.begin("K346 " + name)
+        var preferences = saved
+        preferences["lang"] = language; preferences["advanced"] = advanced
+        preferences["advHistExpanded"] = false; preferences["advHistProduct"] = "claude"
+        preferences["monitor_claude"] = true; preferences["monitor_codex"] = views.count == 2
+        preferences["autoPoll"] = true; preferences["interval"] = 1800
+        preferences["productSubscriptionUSD"] = [String: Double]()
+        preferences["accountSubscriptionUSD"] = [String: Double]()
+        defaults.setVolatileDomain(preferences, forName: UserDefaults.argumentDomain)
+        var frame = RemoteAccountFrame(now: now, sync: sync,
+            allViews: views, visibleViews: views, displayedViews: views)
+        frame.subscriptions = historySubscriptions(views: views, index: historyPreviewIndex(views), now: now, language: language)
+
+        let ok = withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> Bool in
+            let height = mainPanelHeight(empty, empty), width = Int(PANEL_W * 2)
+            guard directoryReady, height.isFinite, height > 0 else { return false }
+            let pixelsHigh = Int(ceil(height * 2))
+            guard let ctx = bitmapContext(width, pixelsHigh) else { return false }
+            ctx.scaleBy(x: 2, y: 2)
+            let size = CGSize(width: PANEL_W, height: height)
+            if advanced {
+                let expectedUsage: [Double] = views[0].data.session.map { [$0, 55, 47] } ?? [55, 47]
+                let cards = advCards(empty, empty)
+                guard cards.count == 1, let card = cards.first, card.product == "claude",
+                      card.rows.compactMap({ $0.limit?.used }) == expectedUsage, card.rows.count == expectedUsage.count
+                else { return false }
+                var drawnCards: [AdvancedDrawElement] = []
+                _ = drawAdvanced(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: now,
+                    record: { if $0.id.hasPrefix("card:") { drawnCards.append($0) } })
+                guard drawnCards.map({ $0.id }) == ["card:0"], drawnCards.first?.rect.height == card.height else { return false }
+            } else {
+                let hits = drawPanel(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: now)
+                let layout = remoteSimplePanelLayout(views: views, now: now)
+                let expectedHeights = views.map { $0.data.session == nil ? CGFloat(183) : CGFloat(198) }
+                guard layout.cards.map({ $0.height }) == expectedHeights, zip(views, layout.cards).allSatisfy({ pair in
+                    let (view, slot) = pair
+                    let rect = CGRect(x: slot.minX, y: height - slot.maxY, width: slot.width, height: slot.height)
+                    return hits.contains { $0.id == "open:" + remoteCardActionURL(product: view.product) && $0.rect == rect }
+                }) else { return false }
+            }
+            guard let image = ctx.makeImage(), image.width == width, image.height == pixelsHigh,
+                  let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,
+                      "public.png" as CFString, 1, nil) else { return false }
+            CGImageDestinationAddImage(destination, image, nil)
+            return CGImageDestinationFinalize(destination)
+        }
+        check(ok, "K346-PNG " + name)
+    }
+    for language in ["ru", "en"] {
+        for mode in ["simple", "advanced"] {
+            render("k346-claude-with-session-\(mode)-\(language).png", language: language, advanced: mode == "advanced", views: [claude])
+            render("k346-claude-without-session-\(mode)-\(language).png", language: language, advanced: mode == "advanced", views: [claudeWeekOnly])
+        }
+    }
+    render("k346-claude-without-session-codex-with-session-simple-ru.png", language: "ru", advanced: false, views: [claudeWeekOnly, codex])
+}
+
 private func renderK345AdvancedPreviews(previewDir: URL, check: (Bool, String) -> Void) {
     let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k345-previews", isDirectory: true)
     let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
@@ -1276,6 +1354,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
         }
     }
     renderK345AdvancedPreviews(previewDir: previewDir, check: check)
+    renderK346QuotaPreviews(previewDir: previewDir, check: check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }
