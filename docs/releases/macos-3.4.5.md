@@ -9,7 +9,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `1ec1b8901ae042f17b5ddd4049e5f8385c3de9a86bf895217a87c4c0ad6563f5`
 
 <!--EN-->
 **Advanced view now includes Astra 6.2, Astra 6.3 and Sol 6.2 for Codex.** In the “7 days · $ at API” bars, versions in the same family share a segment and colour. New Astra and Sol versions without a separate price use the newest known rate in their family. Codex bar values and the API total will rise noticeably: Sol 6.2 was previously unpriced, and the calculation is now corrected.
@@ -20,4 +20,4 @@ DMG SHA-256: `<SHA>`
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `1ec1b8901ae042f17b5ddd4049e5f8385c3de9a86bf895217a87c4c0ad6563f5`
