@@ -97,8 +97,8 @@ release, rules below describe these current readers and writers.
 }
 ```
 
-- `days` keys are **local calendar dates of that machine** (`yyyy-MM-dd`, its `tz`), last
-  **45 days** only. Model ids are raw, exactly as they appear in the logs; the reader prices them.
+- Writers keep the last **45 days** of their own usage in `days`, keyed by **local calendar date**
+  (`yyyy-MM-dd` in the machine's `tz`). Model ids are raw, exactly as they appear in the logs. The reader prices them.
 - Field meaning matches `DayModelUsage` in the macOS source:
   - Claude (`~/.claude/projects/**.jsonl`, **including** `<session>/subagents/agent-*.jsonl`):
     `message.usage.input_tokens` → `input`, `output_tokens` → `output`,
@@ -168,9 +168,14 @@ release, rules below describe these current readers and writers.
   *Read rules → Validation (C7)* to the v1 envelope (`machine.*`, `tz`, keys of `days`).
 - An absent `updated` is accepted. If present, it must parse as an ISO-8601 timestamp;
   **fractional seconds are accepted** on both platforms. An invalid timestamp (including null)
-  or one older than 45 days rejects the file. Digits in any timestamp are ASCII `0-9` only, on both
+  rejects the file. Digits in any timestamp are ASCII `0-9` only, on both
   ports (Linux narrows `\d` in `common._TS_RE` to `[0-9]`; decision 2026-10-18): a non-ASCII digit
   (e.g. U+FF12) makes the timestamp invalid.
+- Starting with **macOS 3.4.6**, the reader skips another machine's entire file when its `updated`
+  is strictly more than **14 days** before the read time. The machine and its usage return on the first
+  read after its next upload. This age check never applies to the reader's own file.
+  The Linux reader remains frozen at **45 days**.
+- A heartbeat PATCH refreshes `updated`, so a machine that keeps syncing stays visible even with no usage.
 - The six counters (`input`, `output`, `cacheRead`, `cacheWrite5m`, `cacheWrite1h`, `turns`) default
   to zero when missing. Each supplied value must be an integer in **0…10^15**; booleans are not
   numbers. An invalid counter (including a non-integer token, above) rejects the entire model record.
@@ -552,8 +557,7 @@ The optional root `captions` object maps that key to `{"text": "Team", "setAt": 
   fields or security signatures. A caption-only edit changes `metaHash`, not `pushHash`.
 - Any PATCH writes the whole file (current `days`, `accounts`, `captions`, `lastSeenAt = updated = now`) and updates all
   three. `lastSeenAt` is part of the snapshot but of no fingerprint. A heartbeat moves only `lastSeenAt` and `updated`:
-  never `asOf`, the attempt or the schedule; two non-due ticks within 600 s give 0 PATCH. `updated` moves on **every**
-  PATCH, heartbeat included: v1 readers drop files by its 45-day age, so the heartbeat keeps the machine alive for them too.
+  never `asOf`, the attempt or the schedule. Two non-due ticks within 600 s give 0 PATCH.
 - **Order on a polling tick** (publisher pass, Linux `file_lock("quota")` → `file_lock("sync")`, wait ≤ 60 s):
   1. one validating `GET /gists/{id}` (`public == false`), merge other files, coordination decision (*Read rules*);
   2. save the attempt locally first; if it can't be saved → no request;

@@ -1590,6 +1590,7 @@ let SYNC_KC_SERVICE = "Claude Codex Limits GitHub"
 let SYNC_REMOTE_PATH = DATA_DIR + "/sync-remote.json"
 let MACHINE_ID_PATH = DATA_DIR + "/machine-id"
 let SYNC_KEEP_DAYS: Double = 45
+let SYNC_STALE_MACHINE_DAYS: Double = 14
 let SYNC_MANIFEST = "ccl-sync.json"
 let SYNC_KEYCHAIN_BACKOFF: TimeInterval = 30 * 60
 let SYNC_INTERVAL: TimeInterval = 600
@@ -3726,7 +3727,7 @@ final class GitHubSync {
         var seen = Set<String>()
         let iso = ISO8601DateFormatter(), fractionalISO = ISO8601DateFormatter()
         fractionalISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let oldest = now.addingTimeInterval(-SYNC_KEEP_DAYS * 86400)
+        let oldest = now.addingTimeInterval(-SYNC_STALE_MACHINE_DAYS * 86400)
         for name in contents.keys.sorted() {
             guard let c = contents[name] else { continue }
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(c.utf8))) as? [String: Any],
@@ -4769,10 +4770,15 @@ private struct AccountSettingsLayout {
     var trayCap: CGFloat, trayTop: CGFloat, trayHeight: CGFloat
     var subCap: CGFloat, subTop: CGFloat, subHeight: CGFloat
     var syncCap: CGFloat, syncTop: CGFloat, soundsTop: CGFloat
+    var aboutCap: CGFloat { soundsTop + SET_ROW_H + SET_GAP }
 }
 private func accountSettingsLayout() -> AccountSettingsLayout {
+    if let frame = REMOTE_ACCOUNT_FRAME { return accountSettingsLayout(frame: frame) }
     let snapshot = readerLocalSnapshot.snapshot()
-    let frame = REMOTE_ACCOUNT_FRAME ?? captureAccountFrame(snapshot.local.0, snapshot.local.1, now: remoteRenderNow())
+    let frame = captureAccountFrame(snapshot.local.0, snapshot.local.1, now: remoteRenderNow())
+    return accountSettingsLayout(frame: frame)
+}
+private func accountSettingsLayout(frame: RemoteAccountFrame) -> AccountSettingsLayout {
     let views = remoteSortedPresentationViews(views: frame.allViews.map { remotePresentationView($0, sync: frame.sync, now: frame.now) }, language: appLang())
     let model = remoteSettingsModel(views: views, hidden: hiddenAccounts(),
         polling: ["claude": productEnabled("claude"), "codex": productEnabled("codex")],
@@ -4796,7 +4802,7 @@ private func accountSettingsLayout() -> AccountSettingsLayout {
 }
 func setSndTop() -> CGFloat { accountSettingsLayout().soundsTop }
 /// Top of the «О ПРИЛОЖЕНИИ» caption, right under the sounds row.
-func setAboutCap() -> CGFloat { setSndTop() + SET_ROW_H + SET_GAP }
+func setAboutCap() -> CGFloat { accountSettingsLayout().aboutCap }
 /// On the sounds screen the first caption sits where «ОБЩИЕ» sits in Settings.
 func setCap1() -> CGFloat { 50 }
 func soundsPageHeight() -> CGFloat {
@@ -7415,7 +7421,7 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
 
     // sounds group — one summary row; the three cards below only when unfolded
     do {
-        let top = setSndTop()
+        let top = settings.soundsTop
         roundFill(rectTL(cardX, top, cardW, SET_ROW_H), 12, gray(1, 0.04)); roundStroke(rectTL(cardX, top, cardW, SET_ROW_H), 12, gray(1, 0.06), 1)
         drawSF(ctx, "speaker.wave.2", in: rectTL(cardX + 14, top + (SET_ROW_H - 16) / 2, 18, 16), textMid)
         text(attr(tr("Звуки", "Sounds"), 13, .regular, textHi), x: cardX + 42, topY: top + (SET_ROW_H - 13) / 2 - 1)
@@ -7424,7 +7430,7 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
         hits.append(Hit(id: "sounds:open", rect: rectTL(cardX, top, cardW, SET_ROW_H)))
     }
     // section 5 — about / check for updates
-    let capD = setAboutCap()
+    let capD = settings.aboutCap
     text(attr(tr("О ПРИЛОЖЕНИИ", "ABOUT"), 9.5, .semibold, textLo), x: pad + 2, topY: capD)
     let c4top = capD + 16, c4H: CGFloat = 44
     roundFill(rectTL(cardX, c4top, cardW, c4H), 12, gray(1, 0.04)); roundStroke(rectTL(cardX, c4top, cardW, c4H), 12, gray(1, 0.06), 1)
@@ -7813,6 +7819,8 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     private var quotaButtons: [NSButton] = []
     var mainScroll: CGFloat = 0
     private var mainScroller: NSScroller?
+    // Hand off one measurement to AppKit's next draw, which may be deferred.
+    private var pendingSettingsFrame: RemoteAccountFrame?
     fileprivate var captionEditor: NSTextField?
     fileprivate var captionCounter: NSTextField?
     fileprivate var captionError: NSTextField?
@@ -7854,8 +7862,9 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
 
     private func showGitHubSettings() {
         setMode(.settings)
-        let layout = accountSettingsLayout()
-        let excess = max(0, settingsTotalHeight(about) - bounds.height)
+        let layout = liveSettingsLayout()
+        let height = settingsTotalHeight(about, aboutCap: layout.aboutCap)
+        let excess = scrollExcess(height)
         mainScroll = min(excess, max(0, layout.syncCap - 14))
         needsDisplay = true
     }
@@ -7878,11 +7887,22 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         return min(height, screen.visibleFrame.height - 24)
     }
 
+    private func liveSettingsLayout() -> AccountSettingsLayout {
+        let frame = pendingSettingsFrame ?? captureAccountFrame(claude, codex, now: Date())
+        return accountSettingsLayout(frame: frame)
+    }
+
+    fileprivate func prepareSettingsHeight() -> CGFloat {
+        pendingSettingsFrame = captureAccountFrame(claude, codex, now: Date())
+        return settingsTotalHeight(about, aboutCap: liveSettingsLayout().aboutCap)
+    }
+
     /// Resize the panel (anchored at its top edge) to fit the current mode/state.
-    func resizeToContent() {
-        var targetH = mainPanelHeight(claude, codex)
+    func resizeToContent(settingsHeight: CGFloat? = nil) {
+        if mode != .settings { pendingSettingsFrame = nil }
+        var targetH: CGFloat
         if mode == .settings {
-            targetH = settingsTotalHeight(about)
+            targetH = settingsHeight ?? prepareSettingsHeight()
         } else if mode == .sounds {
             targetH = soundsPageHeight()
         } else if mode == .whatsnew {
@@ -7898,6 +7918,8 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         } else if case .remoteSignIn(let copy) = mode {
             let screenMax = (window?.screen?.visibleFrame.height ?? 800) - 40
             targetH = min(screenMax, claudeFixHeight(copy))
+        } else {
+            targetH = mainPanelHeight(claude, codex)
         }
         if mode == .main || mode == .settings {
             targetH = screenClampedContentHeight(targetH)
@@ -7914,12 +7936,18 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let previousFrame = REMOTE_ACCOUNT_FRAME
-        let frame = (mode == .main || mode == .settings) ? captureAccountFrame(claude, codex, now: Date()) : nil
+        let frame: RemoteAccountFrame?
+        if mode == .settings {
+            frame = pendingSettingsFrame ?? captureAccountFrame(claude, codex, now: Date())
+        } else {
+            frame = mode == .main ? captureAccountFrame(claude, codex, now: Date()) : nil
+        }
+        pendingSettingsFrame = nil
         REMOTE_ACCOUNT_FRAME = frame
         defer { REMOTE_ACCOUNT_FRAME = previousFrame }
         if mode == .settings || mode == .sounds {
             let contentHeight = mode == .settings ? settingsTotalHeight(about) : bounds.height
-            let excess = max(0, contentHeight - bounds.height)
+            let excess = scrollExcess(contentHeight)
             mainScroll = min(excess, max(0, mainScroll))
             let offset = bounds.height - contentHeight + mainScroll
             ctx.saveGState(); ctx.clip(to: bounds); ctx.translateBy(x: 0, y: offset)
@@ -8086,14 +8114,19 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
 
     private func scrollableContentHeight() -> CGFloat? {
         switch mode {
-        case .settings: return settingsTotalHeight(about)
+        case .settings: return settingsTotalHeight(about, aboutCap: liveSettingsLayout().aboutCap)
         case .main: return mainPanelHeight(claude, codex)
         case .remoteSignIn(let copy): return claudeFixHeight(copy)
         default: return nil
         }
     }
+    private func scrollExcess(_ contentHeight: CGFloat) -> CGFloat {
+        // A pending resize or a fractional frame difference is not screen overflow.
+        if mode == .settings, contentHeight <= screenClampedContentHeight(contentHeight) { return 0 }
+        return max(0, contentHeight - bounds.height)
+    }
     private func updateContentScroller(_ contentHeight: CGFloat) {
-        let excess = max(0, contentHeight - bounds.height)
+        let excess = scrollExcess(contentHeight)
         guard excess > 0 else { mainScroller?.isHidden = true; return }
         let scroller = mainScroller ?? NSScroller(frame: .zero)
         if mainScroller == nil {
@@ -8106,12 +8139,12 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     }
     @objc private func mainScrolled(_ sender: NSScroller) {
         guard let contentHeight = scrollableContentHeight() else { return }
-        let excess = max(0, contentHeight - bounds.height)
+        let excess = scrollExcess(contentHeight)
         mainScroll = CGFloat(sender.doubleValue) * excess; needsDisplay = true
     }
     override func scrollWheel(with event: NSEvent) {
         if let contentHeight = scrollableContentHeight() {
-            let excess = max(0, contentHeight - bounds.height)
+            let excess = scrollExcess(contentHeight)
             mainScroll = min(excess, max(0, mainScroll - event.scrollingDeltaY)); needsDisplay = true
             return
         }
@@ -8529,9 +8562,15 @@ final class PanelController {
 
     func refreshContentLayout() {
         // Reset deadlines can change the layout between successful quota responses.
-        if panel.isVisible, view.mode == .main,
-           abs(panel.frame.height - view.screenClampedContentHeight(mainPanelHeight(view.claude, view.codex))) > 0.5 {
-            view.resizeToContent()
+        guard panel.isVisible, view.mode == .main || view.mode == .settings else {
+            view.needsDisplay = true
+            return
+        }
+        let settingsHeight: CGFloat? = view.mode == .settings ? view.prepareSettingsHeight() : nil
+        let height = settingsHeight ?? mainPanelHeight(view.claude, view.codex)
+        let target = view.screenClampedContentHeight(height)
+        if abs(panel.frame.height - target) > 0.5 {
+            view.resizeToContent(settingsHeight: settingsHeight)
         } else {
             view.needsDisplay = true
         }
