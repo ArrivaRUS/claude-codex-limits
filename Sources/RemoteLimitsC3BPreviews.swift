@@ -816,18 +816,6 @@ private func k346OpenPanelChecks(_ check: (Bool, String) -> Void) {
     func heightMatches(_ needed: CGFloat) -> Bool {
         abs(window.frame.height - min(needed, screenCap)) <= 0.5
     }
-    func repaintsWithoutResizing() -> Bool {
-        // resizeToContent anchors the bottom at least 8pt above the visible frame.
-        // At 4pt a redundant call moves the panel even when the height is unchanged.
-        var positioned = window.frame
-        positioned.origin.y = screenFrame.minY + 4
-        window.setFrame(positioned, display: false)
-        let before = window.frame
-        guard abs(before.minY - positioned.minY) <= 0.5 else { return false }
-        controller.view.needsDisplay = false
-        controller.refreshContentLayout()
-        return window.frame == before && controller.view.needsDisplay
-    }
     let before = fixture.scene(fixture.initial, now: fixture.beforeReset) {
         controller.update(claude: fixture.initial, codex: fixture.empty, interval: 1800, updated: fixture.beforeReset)
         return heightMatches(302)
@@ -842,12 +830,186 @@ private func k346OpenPanelChecks(_ check: (Bool, String) -> Void) {
     }
     check(before && expired && recovered, "K346-39 open Simple panel resizes on the reset tick and on the next quota update")
 
-    let sameHeight = fixture.scene(fixture.refreshed, now: fixture.afterReset) { repaintsWithoutResizing() }
-    let count = 2 * (Int(ceil(screenFrame.height / 180)) + 1)
-    let clamped = fixture.scene(fixture.refreshed, now: fixture.afterReset, count: count) {
-        let rawHeight = mainPanelHeight(fixture.refreshed, fixture.empty)
+    struct LayoutSnapshot {
+        let frame: CGRect
+        let rawHeight: CGFloat
+        let target: CGFloat
+        let delta: CGFloat
+        let visible: Bool
+        let mainMode: Bool
+        let wouldResize: Bool
+        let windowScreenCap: CGFloat?
+        let effectiveScreenCap: CGFloat?
+        let visibleFrame: CGRect?
+        let screenFrame: CGRect?
+        let screenScale: CGFloat?
+        let windowScale: CGFloat
+        let screenCount: Int
+    }
+    struct RepaintSnapshot {
+        let initialFrame: CGRect
+        let positioned: CGRect
+        let before: CGRect
+        let positioningAccepted: Bool
+        var dirtyAfterClear: Bool? = nil
+        var beforeRefresh: LayoutSnapshot? = nil
+        var afterRefresh: LayoutSnapshot? = nil
+        var frameUnchanged: Bool? = nil
+        var dirtyAfter: Bool? = nil
+
+        var passed: Bool {
+            let unchanged: Bool = frameUnchanged == true
+            let dirty: Bool = dirtyAfter == true
+            return positioningAccepted && unchanged && dirty
+        }
+    }
+    struct ClampSnapshot {
+        let beforeRefresh: LayoutSnapshot
+        let afterRefresh: LayoutSnapshot
+        let rawHeight: CGFloat
+        let testTarget: CGFloat
+        let overflow: Bool
+        let heightOK: Bool
+        let repaintAttempted: Bool
+        let repaint: RepaintSnapshot?
+    }
+    func layoutSnapshot(frame: CGRect) -> LayoutSnapshot {
+        let currentScreen: NSScreen? = window.screen
+        let visibleFrame: CGRect? = currentScreen?.visibleFrame
+        let currentScreenFrame: CGRect? = currentScreen?.frame
+        let screenScale: CGFloat? = currentScreen?.backingScaleFactor
+        let windowScale: CGFloat = window.backingScaleFactor
+        let screenCount: Int = NSScreen.screens.count
+        let windowScreenCap: CGFloat? = visibleFrame.map { (frame: CGRect) -> CGFloat in frame.height - 24 }
+        // Mirror screenClampedContentHeight's fallback for the diagnostic target.
+        let effectiveFrame: CGRect? = visibleFrame ?? NSScreen.main?.visibleFrame
+        let effectiveCap: CGFloat? = effectiveFrame.map { (frame: CGRect) -> CGFloat in frame.height - 24 }
+        let visible: Bool = window.isVisible
+        let mainMode: Bool = controller.view.mode == .main
+        let rawHeight: CGFloat = mainPanelHeight(controller.view.claude, controller.view.codex)
+        let target: CGFloat = min(rawHeight, effectiveCap ?? rawHeight)
+        let delta: CGFloat = abs(frame.height - target)
+        let exceedsTolerance: Bool = delta > 0.5
+        let wouldResize: Bool = visible && mainMode && exceedsTolerance
+        return LayoutSnapshot(frame: frame, rawHeight: rawHeight, target: target, delta: delta,
+            visible: visible, mainMode: mainMode, wouldResize: wouldResize,
+            windowScreenCap: windowScreenCap, effectiveScreenCap: effectiveCap, visibleFrame: visibleFrame,
+            screenFrame: currentScreenFrame, screenScale: screenScale, windowScale: windowScale,
+            screenCount: screenCount)
+    }
+    func repaintsWithoutResizing() -> RepaintSnapshot {
+        // resizeToContent anchors the bottom at least 8pt above the visible frame.
+        // At 4pt a redundant call moves the panel even when the height is unchanged.
+        let initialFrame: CGRect = window.frame
+        var positioned: CGRect = initialFrame
+        positioned.origin.y = screenFrame.minY + 4
+        window.setFrame(positioned, display: false)
+        let before: CGRect = window.frame
+        let positioningAccepted: Bool = abs(before.minY - positioned.minY) <= 0.5
+        var snapshot = RepaintSnapshot(initialFrame: initialFrame, positioned: positioned, before: before,
+            positioningAccepted: positioningAccepted)
+        if !positioningAccepted {
+            snapshot.beforeRefresh = layoutSnapshot(frame: before)
+            return snapshot
+        }
+        controller.view.needsDisplay = false
+        let dirtyAfterClear: Bool = controller.view.needsDisplay
+        let beforeRefresh: LayoutSnapshot = layoutSnapshot(frame: window.frame)
         controller.refreshContentLayout()
-        return rawHeight > screenCap + 0.5 && heightMatches(rawHeight) && repaintsWithoutResizing()
+        let after: CGRect = window.frame
+        let dirtyAfter: Bool = controller.view.needsDisplay
+        let frameUnchanged: Bool = after == before
+        let afterRefresh: LayoutSnapshot = layoutSnapshot(frame: after)
+        snapshot.dirtyAfterClear = dirtyAfterClear
+        snapshot.beforeRefresh = beforeRefresh
+        snapshot.afterRefresh = afterRefresh
+        snapshot.frameUnchanged = frameUnchanged
+        snapshot.dirtyAfter = dirtyAfter
+        return snapshot
+    }
+
+    let sameHeightSnapshot: RepaintSnapshot = fixture.scene(fixture.refreshed, now: fixture.afterReset) { () -> RepaintSnapshot in
+        repaintsWithoutResizing()
+    }
+    let sameHeight: Bool = sameHeightSnapshot.passed
+    let count = 2 * (Int(ceil(screenFrame.height / 180)) + 1)
+    let clampSnapshot: ClampSnapshot = fixture.scene(fixture.refreshed, now: fixture.afterReset, count: count) { () -> ClampSnapshot in
+        let rawHeight: CGFloat = mainPanelHeight(fixture.refreshed, fixture.empty)
+        let beforeRefresh: LayoutSnapshot = layoutSnapshot(frame: window.frame)
+        controller.refreshContentLayout()
+        let after: CGRect = window.frame
+        let overflow: Bool = rawHeight > screenCap + 0.5
+        let testTarget: CGFloat = min(rawHeight, screenCap)
+        let heightOK: Bool = abs(after.height - testTarget) <= 0.5
+        let afterRefresh: LayoutSnapshot = layoutSnapshot(frame: after)
+        let repaintAttempted: Bool = overflow && heightOK
+        let repaint: RepaintSnapshot? = repaintAttempted ? repaintsWithoutResizing() : nil
+        return ClampSnapshot(beforeRefresh: beforeRefresh, afterRefresh: afterRefresh,
+            rawHeight: rawHeight, testTarget: testTarget, overflow: overflow, heightOK: heightOK,
+            repaintAttempted: repaintAttempted, repaint: repaint)
+    }
+    let repaintPassed: Bool = clampSnapshot.repaint?.passed == true
+    let clamped: Bool = clampSnapshot.overflow && clampSnapshot.heightOK && repaintPassed
+
+    if !sameHeight || !clamped {
+        func valueText<T>(_ value: T?) -> String {
+            guard let value: T = value else { return "n/a" }
+            return "\(value)"
+        }
+        func rectText(_ rect: CGRect?) -> String {
+            guard let rect: CGRect = rect else { return "n/a" }
+            let origin: String = "x=\(rect.origin.x) y=\(rect.origin.y)"
+            let size: String = "width=\(rect.width) height=\(rect.height)"
+            return "(\(origin) \(size))"
+        }
+        func printLayout(_ phase: String, _ step: String, _ snapshot: LayoutSnapshot?) {
+            let prefix: String = "DIAG K346-40 \(phase) \(step)"
+            guard let snapshot: LayoutSnapshot = snapshot else {
+                print("\(prefix) n/a")
+                return
+            }
+            let height: String = "rawHeight=\(snapshot.rawHeight) screenCap=\(screenCap) target=\(snapshot.target) delta=\(snapshot.delta)"
+            let caps: String = "windowScreenCap=\(valueText(snapshot.windowScreenCap)) effectiveScreenCap=\(valueText(snapshot.effectiveScreenCap))"
+            let flags: String = "visible=\(snapshot.visible) mainMode=\(snapshot.mainMode) wouldResize=\(snapshot.wouldResize)"
+            print("\(prefix) frame=\(rectText(snapshot.frame)) \(height) \(caps) \(flags)")
+            let screenFrames: String = "visibleFrame=\(rectText(snapshot.visibleFrame)) screenFrame=\(rectText(snapshot.screenFrame))"
+            let scales: String = "screenBackingScaleFactor=\(valueText(snapshot.screenScale)) backingScaleFactor=\(snapshot.windowScale)"
+            print("\(prefix) \(screenFrames) \(scales) screenCount=\(snapshot.screenCount)")
+        }
+        func printRepaint(_ phase: String, _ snapshot: RepaintSnapshot?) {
+            let positioning: String = valueText(snapshot?.positioningAccepted)
+            let refreshAttempted: Bool = snapshot?.afterRefresh != nil
+            let unchanged: String = valueText(snapshot?.frameUnchanged)
+            let dirtyAfter: String = valueText(snapshot?.dirtyAfter)
+            let positioningFlags: String = "positioningAccepted=\(positioning) refreshAttempted=\(refreshAttempted)"
+            print("DIAG K346-40 \(phase) repaint \(positioningFlags) frameUnchanged=\(unchanged) dirtyAfter=\(dirtyAfter)")
+            let initial: String = rectText(snapshot?.initialFrame)
+            let positioned: String = rectText(snapshot?.positioned)
+            let before: String = rectText(snapshot?.before)
+            let after: String = rectText(snapshot?.afterRefresh?.frame)
+            print("DIAG K346-40 \(phase) frames prePosition=\(initial) positioned=\(positioned) before=\(before) after=\(after)")
+            let dirtyAfterClear: String = valueText(snapshot?.dirtyAfterClear)
+            print("DIAG K346-40 \(phase) needsDisplay afterClear=\(dirtyAfterClear) afterRefresh=\(dirtyAfter)")
+            printLayout(phase, "beforeRepaintRefresh", snapshot?.beforeRefresh)
+            printLayout(phase, "afterRepaintRefresh", snapshot?.afterRefresh)
+        }
+        let screenCount: Int = NSScreen.screens.count
+        let level: String = "\(window.level.rawValue)"
+        let wantsLayer: Bool = controller.view.wantsLayer
+        let hasLayer: Bool = controller.view.layer != nil
+        let os: String = ProcessInfo.processInfo.operatingSystemVersionString
+        let layerFlags: String = "wantsLayer=\(wantsLayer) hasLayer=\(hasLayer)"
+        print("DIAG K346-40 context screenCount=\(screenCount) windowLevel=\(level) \(layerFlags) os=\(os)")
+        print("DIAG K346-40 sameHeight pass=\(sameHeight) overflow=n/a heightOK=n/a repaintAttempted=true")
+        printRepaint("sameHeight", sameHeightSnapshot)
+        let clampFlags: String = "overflow=\(clampSnapshot.overflow) heightOK=\(clampSnapshot.heightOK)"
+        let attempted: Bool = clampSnapshot.repaintAttempted
+        print("DIAG K346-40 clamped pass=\(clamped) \(clampFlags) repaintAttempted=\(attempted)")
+        let clampHeights: String = "rawHeight=\(clampSnapshot.rawHeight) screenCap=\(screenCap) target=\(clampSnapshot.testTarget)"
+        print("DIAG K346-40 clamped heightCheck \(clampHeights)")
+        printLayout("clamped", "beforeInitialRefresh", clampSnapshot.beforeRefresh)
+        printLayout("clamped", "afterInitialRefresh", clampSnapshot.afterRefresh)
+        printRepaint("clamped", clampSnapshot.repaint)
     }
     check(sameHeight && clamped, "K346-40 unchanged and screen-clamped panel heights repaint without resizing again")
 }
