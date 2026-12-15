@@ -2765,18 +2765,14 @@ final class GitHubSync {
         return "macOS \(v.majorVersion).\(v.minorVersion)"
     }
 
-    /// Restore the last known state at launch, so the history shows other machines offline.
+    /// Restore the matching cache in full for offline use. The next successful gist read
+    /// replaces it with a fresh merge that excludes stale machines.
     func load() { q.async { self.loadSynchronously() } }
 
     private func startupRemoteCache(_ data: Data?) -> SyncRemoteCache {
         guard let data = data,
               let cache = try? JSONDecoder().decode(SyncRemoteCache.self, from: data),
               syncCacheMatches(cache, snapshot: authOwner?.snapshot()) else { return SyncRemoteCache() }
-        // Cached days are already summed. Only a fresh gist read can separate the machines.
-        let now = clock()
-        for machine in cache.machines where machine.id != machineId {
-            if syncMachineIsStale(updated: machine.updated, now: now) { return SyncRemoteCache() }
-        }
         return cache
     }
 

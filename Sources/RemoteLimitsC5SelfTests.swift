@@ -2693,22 +2693,42 @@ private func k346OwnWriterRetention(_ check: C5Check) {
 }
 
 private func k346StartupCacheChecks(_ check: (Bool, String) -> Void) {
-    struct Scenario {
-        let id: String
-        let updated: Date?
-        let keep: Bool
+    let now: Date = Date(timeIntervalSince1970: 1_800_000_000)
+    let agedAt: Date = now.addingTimeInterval(-14 * 86_400 - 1)
+    let agedDay: String = dayKey(agedAt)
+    let freshDay: String = dayKey(now)
+    let gistID: String = "k346-startup-fixture"
+    let model: String = "claude-sonnet-4-6"
+    let agedInput: Int = 3_000_000
+    let freshInput: Int = 1_000_000
+    let aged = SyncCachedMachine(id: "k346-startup-aged", name: "cached-aged", os: "Test", updated: agedAt)
+    let fresh = SyncCachedMachine(id: "k346-startup-fresh", name: "cached-fresh", os: "Test", updated: now)
+    let formatter = ISO8601DateFormatter()
+
+    func file(_ machine: SyncCachedMachine, updated: Date, day: String, input: Int, label: String) -> String? {
+        let stamp: String = formatter.string(from: updated)
+        let days: [String: [String: [String: Int]]] = [day: [model: ["input": input, "turns": 1]]]
+        let account: [String: Any] = [
+            "product": "claude", "label": label, "status": "ok", "asOf": stamp,
+            "windows": ["weekly": ["pct": 47]], "days": days
+        ]
+        let object: [String: Any] = [
+            "schema": 1, "machine": ["id": machine.id, "name": machine.name, "os": machine.os],
+            "updated": stamp, "days": ["claude": days], "accounts": [account]
+        ]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: object) else { return nil }
+        return String(decoding: bytes, as: UTF8.self)
     }
-    let now = Date(timeIntervalSince1970: 1_800_000_000)
-    let ownID = "k346-startup-own", peerID = "k346-startup-peer"
-    let exact = now.addingTimeInterval(-14 * 86_400)
-    let scenarios = [
-        Scenario(id: peerID, updated: exact.addingTimeInterval(-1), keep: false),
-        Scenario(id: peerID, updated: exact, keep: true),
-        Scenario(id: peerID, updated: nil, keep: true),
-        Scenario(id: ownID, updated: now.addingTimeInterval(-46 * 86_400), keep: true)
-    ]
-    let day: String = dayKey(now)
-    let model = "claude-sonnet-4-6"
+    func machineIDs(_ cache: SyncRemoteCache) -> Set<String> {
+        Set(cache.machines.map { (machine: SyncCachedMachine) -> String in machine.id })
+    }
+    func accountLabels(_ cache: SyncRemoteCache) -> [String] {
+        (cache.accounts ?? []).compactMap { (account: RemoteAccount) -> String? in account.label }
+    }
+    func peerNames(_ state: SyncUIState) -> Set<String> {
+        let peers = state.machines.filter { (row: SyncMachine) -> Bool in !row.isSelf }
+        return Set(peers.map { (row: SyncMachine) -> String in row.name })
+    }
     func apiSpend(_ cache: SyncRemoteCache) -> Double {
         let index = historyUsageIndex(local: UsageIndex(), remote: cache)
         let subscriptions = historySubscriptions(views: [], index: index, now: now, language: "en")
@@ -2717,6 +2737,22 @@ private func k346StartupCacheChecks(_ check: (Bool, String) -> Void) {
         return subscriptionMoneySummary(claude, price: (20, false), now: now).usdApi
     }
     func run(useOwner: Bool) -> Bool {
+        guard let labelKey = accountLabelKey(gistId: gistID),
+              let agedLabel = accountLabel(product: "claude", localId: aged.id, labelKey: labelKey),
+              let freshLabel = accountLabel(product: "claude", localId: fresh.id, labelKey: labelKey) else { return false }
+        guard let agedFile = file(aged, updated: agedAt, day: agedDay, input: agedInput, label: agedLabel),
+              let freshFile = file(fresh, updated: now, day: freshDay, input: freshInput, label: freshLabel) else { return false }
+        let files: [String: Any] = [
+            "machine-\(aged.id).json": ["content": agedFile],
+            "machine-\(fresh.id).json": ["content": freshFile]
+        ]
+        let gist: [String: Any] = ["id": gistID, "public": false, "files": files]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: gist) else { return false }
+        let http = SelfTestHTTP { (call: SelfTestHTTP.Call) -> SyncHTTPResult in
+            let expectedURL: String = "https://api.github.com/gists/" + gistID
+            guard call.method == "GET", call.url == expectedURL else { return (599, nil, nil, [:]) }
+            return (200, bytes, nil, [:])
+        }
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-startup-" + UUID().uuidString)
         do { try fm.createDirectory(at: directory, withIntermediateDirectories: false) }
@@ -2724,44 +2760,76 @@ private func k346StartupCacheChecks(_ check: (Bool, String) -> Void) {
         defer { try? fm.removeItem(at: directory) }
         let path = directory.appendingPathComponent("remote.json")
         let auth = useOwner ? k346ReadyAuthFixture() : nil
-        if useOwner && auth == nil { return false }
-        return scenarios.allSatisfy { (scenario: Scenario) -> Bool in
-            let suspect = SyncCachedMachine(id: scenario.id, name: "cached-candidate", os: "Test", updated: scenario.updated)
-            let fresh = SyncCachedMachine(id: "k346-startup-fresh", name: "cached-fresh", os: "Test", updated: now)
-            var written = SyncRemoteCache()
-            written.authEpoch = auth?.binding.epoch; written.authUserID = auth?.binding.userID
-            written.machines = [suspect, fresh]
-            written.days = ["claude": [day: [model: DayModelUsage(input: 2_000_000, turns: 2)]]]
-            do { try JSONEncoder().encode(written).write(to: path, options: .atomic) }
-            catch { return false }
-            let defaults = MemorySelfTestDefaults()
-            defaults.set("fixture", forKey: "syncLogin")
-            let keychain = SelfTestKeychainStore("fixture-token")
-            let sync = GitHubSync(transport: OFFLINE_SYNC_HTTP, keychain: ScriptedSyncKeychain(store: keychain),
-                defaults: defaults, remotePath: path.path, machineId: ownID,
-                authOwner: auth?.makeOwner(), clock: { () -> Date in now })
-            sync.loadSynchronously()
-            let cache = sync.remoteSnapshot(), ui = sync.ui
-            guard ui.phase == .on else { return false }
-            let peers = ui.machines.filter { (row: SyncMachine) -> Bool in !row.isSelf }
-            let names = Set(peers.map { (row: SyncMachine) -> String in row.name })
-            if scenario.keep {
-                let restoredIDs = Set(cache.machines.map { (machine: SyncCachedMachine) -> String in machine.id })
-                let idsMatch: Bool = restoredIDs == [suspect.id, fresh.id]
-                let freshVisible: Bool = names.contains(fresh.name)
-                let candidateVisible: Bool = scenario.id == ownID || names.contains(suspect.name)
-                let machinesRestored: Bool = idsMatch && freshVisible && candidateVisible
-                let daysRestored: Bool = cache.days["claude"]?[day]?[model]?.input == 2_000_000
-                return machinesRestored && daysRestored && apiSpend(cache) == 4
-            }
-            let cacheDiscarded: Bool = cache.machines.isEmpty && cache.days.isEmpty
-            return cacheDiscarded && names.isEmpty && apiSpend(cache) == 0
+        if useOwner {
+            guard auth?.binding.epoch != nil, auth?.binding.userID != nil else { return false }
         }
+        var written = SyncRemoteCache()
+        // Non-nil fixture metadata also exercises restoration in the ownerless adapter.
+        written.authEpoch = auth?.binding.epoch ?? "fixture-epoch"
+        written.authUserID = auth?.binding.userID ?? "fixture-user"
+        written.labelKey = labelKey
+        written.machines = [aged, fresh]
+        let agedUsage = DayModelUsage(input: agedInput, turns: 1)
+        let freshUsage = DayModelUsage(input: freshInput, turns: 1)
+        written.days = ["claude": [agedDay: [model: agedUsage], freshDay: [model: freshUsage]]]
+        let agedAccount = RemoteAccount(product: "claude", label: agedLabel, status: "ok", asOf: agedAt,
+            days: [agedDay: [model: agedUsage]], machineId: aged.id, machineName: aged.name)
+        let freshAccount = RemoteAccount(product: "claude", label: freshLabel, status: "ok", asOf: now,
+            days: [freshDay: [model: freshUsage]], machineId: fresh.id, machineName: fresh.name)
+        written.accounts = [agedAccount, freshAccount]
+        do { try JSONEncoder().encode(written).write(to: path, options: .atomic) }
+        catch { return false }
+        let defaults = MemorySelfTestDefaults()
+        defaults.set("fixture", forKey: "syncLogin")
+        defaults.set(gistID, forKey: "syncGistId")
+        defaults.set(now, forKey: "syncDiscoveredAt")
+        let keychain = SelfTestKeychainStore("fixture-token")
+        let sync = GitHubSync(transport: http.transport, keychain: ScriptedSyncKeychain(store: keychain),
+            defaults: defaults, remotePath: path.path, machineId: "k346-startup-own",
+            authOwner: auth?.makeOwner(), clock: { () -> Date in now })
+
+        sync.loadSynchronously()
+        let restored = sync.remoteSnapshot()
+        let restoredUI = sync.ui
+        let restoredIDs: Set<String> = [aged.id, fresh.id]
+        let restoredNames: Set<String> = [aged.name, fresh.name]
+        let restoredLabels: Set<String> = [agedLabel, freshLabel]
+        let restoredAgedInput: Int? = restored.days["claude"]?[agedDay]?[model]?.input
+        let restoredFreshInput: Int? = restored.days["claude"]?[freshDay]?[model]?.input
+        let restoredSpend: Double = apiSpend(restored)
+        guard restoredUI.phase == .on, http.calls.isEmpty else { return false }
+        guard machineIDs(restored) == restoredIDs, peerNames(restoredUI) == restoredNames else { return false }
+        guard Set(accountLabels(restored)) == restoredLabels else { return false }
+        guard restoredAgedInput == agedInput, restoredFreshInput == freshInput, restoredSpend == 8 else { return false }
+        guard restored.labelKey == labelKey, restored.authEpoch == written.authEpoch,
+              restored.authUserID == written.authUserID else { return false }
+
+        let outcome = sync.syncSynchronously(mode: .readOnly)
+        guard case .success = outcome, http.calls.count == 1 else { return false }
+        let current = sync.remoteSnapshot()
+        let currentUI = sync.ui
+        let currentIDs: Set<String> = [fresh.id]
+        let currentNames: Set<String> = [fresh.name]
+        let agedDayAbsent: Bool = current.days["claude"]?[agedDay] == nil
+        let currentFreshInput: Int? = current.days["claude"]?[freshDay]?[model]?.input
+        let currentSpend: Double = apiSpend(current)
+        guard currentUI.phase == .on, currentUI.lastSync == now else { return false }
+        guard machineIDs(current) == currentIDs, peerNames(currentUI) == currentNames else { return false }
+        guard agedDayAbsent, currentFreshInput == freshInput, currentSpend == 2 else { return false }
+        guard current.labelKey == labelKey, accountLabels(current) == [freshLabel] else { return false }
+        guard current.authEpoch == auth?.binding.epoch, current.authUserID == auth?.binding.userID else { return false }
+
+        guard let savedBytes = try? Data(contentsOf: path),
+              let saved = try? JSONDecoder().decode(SyncRemoteCache.self, from: savedBytes) else { return false }
+        let savedIDsMatch: Bool = machineIDs(saved) == currentIDs
+        let savedLabelMatches: Bool = saved.labelKey == labelKey
+        let savedSpendMatches: Bool = apiSpend(saved) == currentSpend
+        return savedIDsMatch && savedLabelMatches && savedSpendMatches
     }
     let ownerless: Bool = run(useOwner: false)
     let withOwner: Bool = run(useOwner: true)
-    check(ownerless, "K346-53 startup without authOwner drops the whole aged cache and retains exact, undated and own machines")
-    check(withOwner, "K346-54 startup with authOwner drops the whole aged cache and retains exact, undated and own machines")
+    check(ownerless, "K346-53 startup without authOwner restores the cache and the first read drops the aged machine")
+    check(withOwner, "K346-54 startup with authOwner restores the cache and the first read drops the aged machine")
 }
 
 private func c5C524(_ check: C5Check) {
