@@ -1782,6 +1782,11 @@ func syncKeychainReadError(_ result: SyncKeychainRead) -> String {
     }
 }
 
+func syncMachineIsStale(updated: Date?, now: Date) -> Bool {
+    guard let updated = updated else { return false }
+    return updated < now.addingTimeInterval(-SYNC_STALE_MACHINE_DAYS * 86400)
+}
+
 struct SyncCachedMachine: Codable {
     var id: String; var name: String; var os: String; var updated: Date?
     var lastSeenAt: Date? = nil
@@ -2763,24 +2768,31 @@ final class GitHubSync {
     /// Restore the last known state at launch, so the history shows other machines offline.
     func load() { q.async { self.loadSynchronously() } }
 
+    private func startupRemoteCache(_ data: Data?) -> SyncRemoteCache {
+        guard let data = data,
+              let cache = try? JSONDecoder().decode(SyncRemoteCache.self, from: data),
+              syncCacheMatches(cache, snapshot: authOwner?.snapshot()) else { return SyncRemoteCache() }
+        // Cached days are already summed. Only a fresh gist read can separate the machines.
+        let now = clock()
+        for machine in cache.machines where machine.id != machineId {
+            if syncMachineIsStale(updated: machine.updated, now: now) { return SyncRemoteCache() }
+        }
+        return cache
+    }
+
     /// For isolated callers without a run loop; do not overlap with queued operations.
     func loadSynchronously() {
         let d = defaults
         let cachedData = readRemoteCacheData()
         if let owner = authOwner {
             let result = owner.ensureAccess(reason: "startup")
-            var cache = SyncRemoteCache()
-            if let data = cachedData,
-               let loaded = try? JSONDecoder().decode(SyncRemoteCache.self, from: data),
-               syncCacheMatches(loaded, snapshot: owner.snapshot()) { cache = loaded }
+            let cache = startupRemoteCache(cachedData)
             lock.lock(); _remote = cache; lock.unlock()
             _ = projectAuth(result)
             return
         }
-        if let data = cachedData,
-           let c = try? JSONDecoder().decode(SyncRemoteCache.self, from: data) {
-            lock.lock(); _remote = c; lock.unlock()
-        }
+        let cache = startupRemoteCache(cachedData)
+        lock.lock(); _remote = cache; lock.unlock()
         // «Revoked» wins over a token still in the Keychain: a confirmed-dead token may stay
         // there when its deletion timed out. Only a new sign-in clears the flag.
         // A missing token with a known login needs a new sign-in; transient Keychain
@@ -3727,7 +3739,6 @@ final class GitHubSync {
         var seen = Set<String>()
         let iso = ISO8601DateFormatter(), fractionalISO = ISO8601DateFormatter()
         fractionalISO.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let oldest = now.addingTimeInterval(-SYNC_STALE_MACHINE_DAYS * 86400)
         for name in contents.keys.sorted() {
             guard let c = contents[name] else { continue }
             guard let obj = (try? JSONSerialization.jsonObject(with: Data(c.utf8))) as? [String: Any],
@@ -3736,7 +3747,7 @@ final class GitHubSync {
                   id != myId, name == "machine-\(id).json", !seen.contains(id) else { continue }
             let updated = (obj["updated"] as? String).flatMap { iso.date(from: $0) ?? fractionalISO.date(from: $0) }
             if obj["updated"] != nil && updated == nil { continue }
-            if let u = updated, u < oldest { continue }
+            if syncMachineIsStale(updated: updated, now: now) { continue }
             seen.insert(id)
             cache.machines.append(SyncCachedMachine(id: id, name: m["name"] as? String ?? "?", os: m["os"] as? String ?? "", updated: updated))
             guard let days = obj["days"] as? [String: [String: [String: [String: Any]]]] else { continue }

@@ -585,7 +585,6 @@ func mergeV11(_ contents: [String: String], excluding myId: String, now: Date) -
     var result = SyncRemoteCache()
     var records: [RemoteAccount] = [], captions: [String: RemoteCaption] = [:], unattributed: RemoteProductDays = [:]
     var seen = Set<String>(), bytes = 0
-    let oldest = now.addingTimeInterval(-SYNC_STALE_MACHINE_DAYS * 86400)
     let names = contents.keys.filter { $0.hasPrefix("machine-") && $0.hasSuffix(".json") }.sorted().prefix(64)
     for name in names {
         guard let content = contents[name] else { continue }
@@ -599,7 +598,7 @@ func mergeV11(_ contents: [String: String], excluding myId: String, now: Date) -
               !seen.contains(id), name == "machine-\(id).json" else { continue }
         let updated = RemoteLimitsWire.isoDate(obj["updated"])
         if obj["updated"] != nil && updated == nil { continue }
-        if id != myId, let updated = updated, updated < oldest { continue }
+        if id != myId, syncMachineIsStale(updated: updated, now: now) { continue }
         seen.insert(id)
         if let rawCaptions = obj["captions"] as? [String: Any] {
             var fileCaptions: [String: RemoteCaption] = [:]

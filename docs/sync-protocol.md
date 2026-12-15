@@ -175,7 +175,14 @@ release, rules below describe these current readers and writers.
   is strictly more than **14 days** before the read time. The machine and its usage return on the first
   read after its next upload. This age check never applies to the reader's own file.
   The Linux reader remains frozen at **45 days**.
-- A heartbeat PATCH refreshes `updated`, so a machine that keeps syncing stays visible even with no usage.
+- v1.1 publishers (macOS 3.4.x and Linux 0.5.x) set `lastSeenAt = updated = now` on every PATCH.
+  With unchanged usage, the automatic heartbeat is due after 600 seconds and runs on the next
+  eligible sync pass. With synchronized clocks, regular successful heartbeats keep the machine
+  visible even without new usage.
+- A v1 publisher without a heartbeat can keep reading the gist without uploading for more than
+  14 days when usage is unchanged. If its file has `updated`, macOS 3.4.6 and later hide the machine
+  once that timestamp is older than 14 days and show it again on the first successful read after
+  the next upload. Files without `updated` remain exempt from the age check.
 - The six counters (`input`, `output`, `cacheRead`, `cacheWrite5m`, `cacheWrite1h`, `turns`) default
   to zero when missing. Each supplied value must be an integer in **0…10^15**; booleans are not
   numbers. An invalid counter (including a non-integer token, above) rejects the entire model record.
