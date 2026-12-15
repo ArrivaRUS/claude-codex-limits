@@ -1013,6 +1013,187 @@ private func k346OpenPanelChecks(_ check: (Bool, String) -> Void) {
     check(sameHeight && clamped, "K346-40 unchanged and screen-clamped panel heights do not resize the open panel again")
 }
 
+private func k346SettingsSync(machineCount: Int, now: Date) -> SyncUIState {
+    let machines = (0..<machineCount).map { (index: Int) -> SyncMachine in
+        SyncMachine(name: "fixture-\(index)", os: "Test", updated: now, isSelf: index == 0)
+    }
+    return SyncUIState(phase: .on, login: "fixture", machines: machines, lastSync: now)
+}
+
+private func k346SettingsHeight(views: [AccountView], now: Date) -> CGFloat {
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    let frame = RemoteAccountFrame(now: now, sync: sync,
+        allViews: views, visibleViews: views, displayedViews: views)
+    return withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> CGFloat in
+        settingsTotalHeight(AboutState())
+    }
+}
+
+func k346SettingsHeightCheck(_ check: (Bool, String) -> Void) {
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain), savedSync = SYNC_PREVIEW
+    var prefs = saved
+    prefs["advanced"] = true
+    prefs["hiddenAccounts"] = [String]()
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    let now: Date = C3_PREVIEW_NOW
+    let views = [c3PreviewView(), c3PreviewView(product: "codex", identity: 2)]
+    func height(_ machineCount: Int) -> CGFloat {
+        SYNC_PREVIEW = k346SettingsSync(machineCount: machineCount, now: now)
+        return k346SettingsHeight(views: views, now: now)
+    }
+    let two: CGFloat = height(2)
+    let three: CGFloat = height(3)
+    let four: CGFloat = height(4)
+    SYNC_PREVIEW = savedSync
+    defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+    let screenCap: CGFloat = 897 - 24
+    let heightStepsMatch: Bool = three - two == 30 && four - three == 30
+    let threeExcess: CGFloat = max(0, three - screenCap)
+    let fourExcess: CGFloat = max(0, four - screenCap)
+    let fits: Bool = three == 866 && threeExcess == 0
+    let overflows: Bool = four == 896 && fourExcess == 23
+    check(heightStepsMatch && fits && overflows,
+          "K346-48 Settings grows by 30pt per machine; on a 897pt screen three fit and four overflow by 23pt")
+}
+
+private func k346OpenSettingsChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K346 open Settings layout and scrolling")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    defer {
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    var prefs = saved
+    prefs["advanced"] = false
+    prefs["monitor_claude"] = true
+    prefs["monitor_codex"] = true
+    prefs["hiddenAccounts"] = [String]()
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+
+    let now: Date = Date()
+    let controller = PanelController()
+    let view = controller.view, window = controller.panel
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    guard let visible = NSScreen.main?.visibleFrame else {
+        check(false, "K346-49 no screen for the open Settings panel")
+        return
+    }
+    let empty = LimitData(present: false)
+    view.claude = empty; view.codex = empty
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: now)
+    let oneHeight: CGFloat = k346SettingsHeight(views: [], now: now)
+    view.setMode(.settings)
+    var start: CGRect = window.frame
+    start.origin = CGPoint(x: visible.minX + 20, y: visible.minY + 20)
+    window.setFrame(start, display: false)
+    window.orderFrontRegardless()
+    guard window.isVisible, let screenFrame = window.screen?.visibleFrame else {
+        check(false, "K346-49 the Settings fixture is not visible on a screen")
+        return
+    }
+    let screenCap: CGFloat = screenFrame.height - 24
+    func heightMatches(_ content: CGFloat) -> Bool {
+        let target: CGFloat = min(content, screenCap)
+        return abs(window.frame.height - target) <= 0.5
+    }
+    func refreshMachines(_ count: Int) {
+        SYNC_PREVIEW = k346SettingsSync(machineCount: count, now: now)
+        controller.refreshContentLayout()
+    }
+    func frameStaysPut() -> Bool {
+        var positioned: CGRect = window.frame
+        positioned.origin.y = screenFrame.minY + 4
+        window.setFrame(positioned, display: false)
+        let before: CGRect = window.frame
+        let positioningAccepted: Bool = abs(before.minY - positioned.minY) <= 0.5
+        guard positioningAccepted else { return false }
+        controller.refreshContentLayout()
+        return window.frame == before
+    }
+    func drawFixture() -> Bool {
+        let bounds: CGRect = view.bounds
+        let width: Int = Int(ceil(bounds.width))
+        let height: Int = Int(ceil(bounds.height))
+        guard let ctx = bitmapContext(width, height) else { return false }
+        let previous = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        defer { NSGraphicsContext.current = previous }
+        view.draw(bounds)
+        return true
+    }
+    func hasScroller() -> Bool {
+        view.subviews.contains { (subview: NSView) -> Bool in subview is NSScroller && !subview.isHidden }
+    }
+    func accountRows() -> Set<String> {
+        let ids = view.hits.compactMap { (hit: Hit) -> String? in
+            hit.id.hasPrefix("accountvisible:") ? hit.id : nil
+        }
+        return Set(ids)
+    }
+
+    refreshMachines(1)
+    let before: CGFloat = window.frame.height
+    let originalFits: Bool = heightMatches(oneHeight)
+    refreshMachines(2)
+    let twoHeight: CGFloat = oneHeight + 30
+    let grew: Bool = window.frame.height > before + 0.5 && heightMatches(twoHeight)
+    refreshMachines(1)
+    let shrank: Bool = abs(window.frame.height - before) <= 0.5 && heightMatches(oneHeight)
+    check(originalFits && grew && shrank, "K346-49 the open Settings panel grows and shrinks when a machine is added and removed")
+
+    let normalStable: Bool = frameStaysPut()
+    let additional: Int = max(3, Int(ceil((screenCap - oneHeight) / 30)) + 1)
+    let tallHeight: CGFloat = oneHeight + CGFloat(additional) * 30
+    refreshMachines(1 + additional)
+    let tallOverflows: Bool = tallHeight > screenCap
+    let reachedCap: Bool = heightMatches(tallHeight)
+    let cappedStable: Bool = frameStaysPut()
+    check(normalStable && tallOverflows && reachedCap && cappedStable,
+          "K346-50 Settings preserves the open frame at the same height, including at the screen cap")
+
+    // No injected account list here: measurement must use the open view's data.
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = nil
+    view.claude = LimitData(weekly: 47, asOf: now)
+    refreshMachines(1)
+    let measuredViewData: Bool = heightMatches(oneHeight + 36)
+    controller.refreshContentLayout() // At the measured height, leave the prepared frame for the next draw.
+    view.codex = LimitData(weekly: 39, asOf: now)
+    let drewMeasured: Bool = drawFixture()
+    let measuredRows: Set<String> = ["accountvisible:claude|l:legacy"]
+    let firstRowsMatch: Bool = accountRows() == measuredRows
+    let drewNew: Bool = drawFixture()
+    let newRows: Set<String> = ["accountvisible:claude|l:legacy", "accountvisible:codex|l:legacy"]
+    let secondRowsMatch: Bool = accountRows() == newRows
+    check(measuredViewData && drewMeasured && firstRowsMatch && drewNew && secondRowsMatch,
+          "K346-51 Settings draws the measured account frame once, then captures the changed accounts")
+
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
+    refreshMachines(1 + additional)
+    let expectedExcess: CGFloat = tallHeight - screenCap
+    view.mainScroll = tallHeight
+    let overflowDrawn: Bool = drawFixture()
+    let overflowScrollMatches: Bool = view.mainScroll == expectedExcess && hasScroller()
+    refreshMachines(1)
+    // Simulate a drawing pass during a resize lag: the content still fits the screen.
+    var undersized: CGRect = window.frame
+    undersized.size.height = oneHeight - 8
+    window.setFrame(undersized, display: false)
+    view.mainScroll = 20
+    let fitsScreen: Bool = oneHeight <= screenCap
+    let isUndersized: Bool = view.bounds.height < oneHeight
+    let fittingDrawn: Bool = drawFixture()
+    let fittingScrollMatches: Bool = view.mainScroll == 0 && !hasScroller()
+    let fittingState: Bool = fitsScreen && isUndersized && fittingDrawn && fittingScrollMatches
+    check(overflowDrawn && overflowScrollMatches && fittingState,
+          "K346-52 Settings scrolls by the exact screen overflow and clears scrolling when the content fits")
+}
+
 private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check: (Bool, String) -> Void) {
     let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k346-previews", isDirectory: true)
     check(directory.deletingLastPathComponent().standardizedFileURL == k345Directory.deletingLastPathComponent().standardizedFileURL,
@@ -1627,6 +1808,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
     renderK345AdvancedPreviews(directory: k345Directory, check: check)
     renderK346QuotaPreviews(previewDir: previewDir, k345Directory: k345Directory, check: check)
     k346OpenPanelChecks(check)
+    k346OpenSettingsChecks(check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }

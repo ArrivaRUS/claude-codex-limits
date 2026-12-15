@@ -2487,6 +2487,165 @@ private func k346ClaudeSessions(_ check: C5Check) {
     k346WeeklyPanelHeightCheck(check)
 }
 
+private func k346MachineAgeChecks(_ check: C5Check) {
+    let now: Date = C5_NOW
+    let day: String = dayKey(now)
+    let ownID = "k346-own"
+    let edgeID = "k346-edge", agedID = "k346-aged", undatedID = "k346-undated"
+    let sharedLabel = "3460000000000041", undatedLabel = "3460000000000042"
+    let agedLabel = "3460000000000043", ownLabel = "3460000000000044"
+    let sonnet = "claude-sonnet-4-6", codexModel = "gpt-6.2-sol"
+    let fmt = ISO8601DateFormatter()
+    let boundary = now.addingTimeInterval(-14 * 86_400)
+    let agedAt = boundary.addingTimeInterval(-1)
+    let observed = fmt.string(from: now.addingTimeInterval(-60))
+    let stamp = fmt.string(from: now)
+
+    func file(_ id: String, updated: Date?, label: String, millionInput: Int,
+              includeCodex: Bool = false, captions: [String: [String: String]] = [:]) -> String {
+        func days(_ model: String, _ input: Int) -> [String: [String: [String: Int]]] {
+            [day: [model: ["input": input * 1_000_000, "turns": 1]]]
+        }
+        func account(_ product: String, _ label: String, _ days: [String: [String: [String: Int]]]) -> [String: Any] {
+            ["product": product, "label": label, "status": "ok", "plan": "pro", "asOf": observed,
+             "windows": ["weekly": ["pct": 47]], "days": days]
+        }
+        let claudeDays = days(sonnet, millionInput)
+        var productDays: [String: Any] = ["claude": claudeDays]
+        var accounts: [[String: Any]] = [account("claude", label, claudeDays)]
+        if includeCodex {
+            let codexDays = days(codexModel, 3)
+            productDays["codex"] = codexDays
+            accounts.append(account("codex", agedLabel, codexDays))
+        }
+        var object: [String: Any] = ["schema": 1, "machine": ["id": id, "name": id, "os": "Test"],
+            "lastSeenAt": stamp, "days": productDays, "accounts": accounts, "captions": captions]
+        if let updated = updated { object["updated"] = fmt.string(from: updated) }
+        let bytes = try? JSONSerialization.data(withJSONObject: object)
+        return bytes.map { (data: Data) -> String in String(decoding: data, as: UTF8.self) } ?? ""
+    }
+    func filename(_ id: String) -> String { "machine-\(id).json" }
+    let agedCaptions = [agedLabel: ["text": "Aged account", "setAt": stamp]]
+    let ownCaptions = [ownLabel: ["text": "Own saved caption", "setAt": stamp]]
+    var files: [String: String] = [
+        filename(edgeID): file(edgeID, updated: boundary, label: sharedLabel, millionInput: 1),
+        filename(agedID): file(agedID, updated: agedAt, label: sharedLabel, millionInput: 4, includeCodex: true, captions: agedCaptions),
+        filename(undatedID): file(undatedID, updated: nil, label: undatedLabel, millionInput: 2),
+        filename(ownID): file(ownID, updated: now.addingTimeInterval(-20 * 86_400), label: ownLabel, millionInput: 8, captions: ownCaptions)
+    ]
+    let expectedMachines: Set<String> = [edgeID, undatedID]
+    let cache = mergeV11(files, excluding: ownID, now: now)
+    let records = cache.accounts ?? []
+    let machineIDs = Set(cache.machines.map { (machine: SyncCachedMachine) -> String in machine.id })
+    let recordIDs = Set(records.map { (account: RemoteAccount) -> String in account.machineId })
+    let edge = cache.machines.first { (machine: SyncCachedMachine) -> Bool in machine.id == edgeID }
+    let undated = cache.machines.first { (machine: SyncCachedMachine) -> Bool in machine.id == undatedID }
+    let datesMatch: Bool = edge?.updated == boundary && undated?.updated == nil
+    let machinesMatch: Bool = machineIDs == expectedMachines && datesMatch
+    let recordsMatch: Bool = records.count == 2 && recordIDs == expectedMachines
+    let claudeTotalMatches: Bool = cache.days["claude"]?[day]?[sonnet]?.input == 3_000_000
+    let onlyCurrentUsage: Bool = claudeTotalMatches && cache.days["codex"] == nil
+    check(machinesMatch && recordsMatch && onlyCurrentUsage,
+          "K346-41 mergeV11 keeps the exact boundary and undated peers and drops the older peer whole")
+    let ownCaptionKept: Bool = cache.captions?[ownLabel]?.text == "Own saved caption"
+    let agedCaptionDropped: Bool = cache.captions?[agedLabel] == nil
+    let ownUsageNotMerged: Bool = !machineIDs.contains(ownID) && !recordIDs.contains(ownID) && claudeTotalMatches
+    check(ownCaptionKept && agedCaptionDropped && ownUsageNotMerged,
+          "K346-42 an old own file supplies captions without duplicating its machine, days or accounts")
+
+    let none = LimitData(present: false)
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    func frame(_ cache: SyncRemoteCache) -> RemoteAccountFrame {
+        remoteAccountFrame(local: (none, none), localIds: [:], remote: cache,
+            hidden: [], menu: [:], sync: sync, now: now)
+    }
+    func sharedSources(_ frame: RemoteAccountFrame) -> Set<String> {
+        guard let shared = frame.visibleViews.first(where: { (view: AccountView) -> Bool in view.label == sharedLabel })
+        else { return [] }
+        let header = remoteSourceHeader(shared, now: now, language: "en", timeZone: k345TimeZone)
+        return Set(header.sources.map { (source: RemoteHeaderSource) -> String in source.reading.machineId })
+    }
+    let withoutAged = frame(cache)
+    let settings = remoteSettingsModel(views: withoutAged.allViews, hidden: [], polling: [:],
+        sync: sync, advanced: true, language: "en")
+    let keptLabels: Set<String> = [sharedLabel, undatedLabel]
+    let cardLabels = withoutAged.visibleViews.compactMap { (view: AccountView) -> String? in view.label }
+    let settingsLabels = settings.accounts.map { (row: RemoteSettingsAccount) -> String in row.historyKey }
+    let cardsMatch: Bool = Set(cardLabels) == keptLabels
+    let settingsMatch: Bool = Set(settingsLabels) == keptLabels
+    let sourcesMatch: Bool = sharedSources(withoutAged) == [edgeID]
+    check(machinesMatch && cardsMatch && settingsMatch && sourcesMatch,
+          "K346-43 excluded machine is absent from the Settings list model, account cards and shared card sources")
+
+    func history(_ cache: SyncRemoteCache, _ frame: RemoteAccountFrame) -> (UsageIndex, [HistorySubscription], Double?) {
+        let index = historyUsageIndex(local: UsageIndex(), remote: cache)
+        let subscriptions = historySubscriptions(views: frame.allViews, index: index, now: now,
+            language: "en", remoteAccounts: cache.accounts ?? [])
+        let claude = subscriptions.first { (row: HistorySubscription) -> Bool in row.product == "claude" }
+        let cost = claude.map { (row: HistorySubscription) -> Double in
+            subscriptionMoneySummary(row, price: (20, false), now: now).usdApi
+        }
+        return (index, subscriptions, cost)
+    }
+    let filtered = history(cache, withoutAged)
+    let filteredUsage: Bool = filtered.0.days["claude"]?[day]?[sonnet]?.input == 3_000_000
+    let codexHistoryAbsent: Bool = filtered.0.days["codex"] == nil
+    let onlyClaudeSubscription: Bool = filtered.1.map { (row: HistorySubscription) -> String in row.product } == ["claude"]
+    let filteredSpend: Bool = filtered.2 == 6
+    check(filteredUsage && codexHistoryAbsent && onlyClaudeSubscription && filteredSpend,
+          "K346-44 history and money exclude all usage from the aged machine")
+
+    let legacy = GitHubSync.merge(files, excluding: ownID, now: now)
+    let legacyIDs = Set(legacy.machines.map { (machine: SyncCachedMachine) -> String in machine.id })
+    let legacyWeek: Bool = legacy.days["claude"]?[day]?[sonnet]?.input == 3_000_000
+    let legacyCodexAbsent: Bool = legacy.days["codex"] == nil
+    check(legacyIDs == expectedMachines && legacyWeek && legacyCodexAbsent,
+          "K346-45 legacy merge has the same strict 14-day boundary and accepts an absent updated")
+
+    files[filename(agedID)] = file(agedID, updated: now, label: sharedLabel, millionInput: 4,
+        includeCodex: true, captions: agedCaptions)
+    let freshCache = mergeV11(files, excluding: ownID, now: now)
+    let freshFrame = frame(freshCache)
+    let freshHistory = history(freshCache, freshFrame)
+    let machineReturned: Bool = freshCache.machines.contains { (machine: SyncCachedMachine) -> Bool in machine.id == agedID }
+    let sourcesReturned: Bool = sharedSources(freshFrame) == [edgeID, agedID]
+    let cardReturned: Bool = freshFrame.visibleViews.contains { (view: AccountView) -> Bool in view.label == agedLabel }
+    let usageReturned: Bool = freshHistory.0.days["claude"]?[day]?[sonnet]?.input == 7_000_000
+    let codexUsageReturned: Bool = freshHistory.0.days["codex"]?[day]?[codexModel]?.input == 3_000_000
+    let moneyReturned: Bool = freshHistory.2 == 14
+    let displayReturned: Bool = machineReturned && sourcesReturned && cardReturned
+    check(displayReturned && usageReturned && codexUsageReturned && moneyReturned,
+          "K346-46 fresh updated brings back the same machine, sources, account and spend")
+}
+
+private func k346OwnWriterRetention(_ check: C5Check) {
+    let now: Date = C5_NOW
+    let day20 = dayKey(now.addingTimeInterval(-20 * 86_400))
+    let day44 = dayKey(now.addingTimeInterval(-44 * 86_400))
+    let day46 = dayKey(now.addingTimeInterval(-46 * 86_400))
+    let model = "claude-sonnet-4-6"
+    var index = UsageIndex()
+    for day in [day20, day44, day46] {
+        index.add("claude", day, model, DayModelUsage(input: 20, turns: 1))
+    }
+    func publishedDays() -> Set<String> {
+        let saved = UsageLogs.shared.snapshot()
+        UsageLogs.shared.useForPreview(index)
+        defer { UsageLogs.shared.useForPreview(saved) }
+        let defaults = MemorySelfTestDefaults()
+        defaults.set(true, forKey: "monitor_claude")
+        let writer = GitHubSync(transport: OFFLINE_SYNC_HTTP, keychain: OfflineSyncKeychain(),
+            defaults: defaults, machineId: "k346-writer", clock: { () -> Date in now })
+        let bytes = Data(writer.selfTestFile().utf8)
+        guard let object = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+              let root = object["days"] as? [String: Any], let days = root["claude"] as? [String: Any]
+        else { return [] }
+        return Set(days.keys)
+    }
+    let expected: Set<String> = [day20, day44]
+    check(publishedDays() == expected, "K346-47 own writer keeps days older than 14 and filters with its 45-day cutoff")
+}
+
 private func c5C524(_ check: C5Check) {
     let (local, cache, views) = c5C524Fixture()
     let index = historyUsageIndex(local: local, remote: cache)
@@ -2593,6 +2752,8 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String
     c5C521(check); c5C522(check); c5C523(check)
     k345Pricing(check); k345AdvancedModels(check)
     k346ClaudeSessions(check)
+    k346MachineAgeChecks(check); k346OwnWriterRetention(check)
+    k346SettingsHeightCheck(check)
     c5C524(check)
     return k344Render
 }
