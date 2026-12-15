@@ -892,24 +892,36 @@ private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check:
             ctx.scaleBy(x: 2, y: 2)
             let size = CGSize(width: PANEL_W, height: height)
             if advanced {
-                let expectedUsage: [Double] = views[0].data.session.map { [$0, 55, 47] } ?? [55, 47]
+                let expectedUsage: [Double] = views[0].data.session.map { (session: Double) -> [Double] in
+                    [session, 55, 47]
+                } ?? [55, 47]
                 let cards = advCards(empty, empty)
-                guard cards.count == 1, let card = cards.first, card.product == "claude",
-                      card.rows.compactMap({ $0.limit?.used }) == expectedUsage, card.rows.count == expectedUsage.count
-                else { return false }
+                guard cards.count == 1, let card = cards.first, card.product == "claude" else { return false }
+                let drawnUsage = card.rows.compactMap { (row: AdvRow) -> Double? in row.limit?.used }
+                let usageMatches: Bool = drawnUsage == expectedUsage
+                let rowCountMatches: Bool = card.rows.count == expectedUsage.count
+                guard usageMatches, rowCountMatches else { return false }
                 var drawnCards: [AdvancedDrawElement] = []
                 _ = drawAdvanced(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: now,
                     record: { if $0.id.hasPrefix("card:") { drawnCards.append($0) } })
-                guard drawnCards.map({ $0.id }) == ["card:0"], drawnCards.first?.rect.height == card.height else { return false }
+                let drawnIDs = drawnCards.map { (element: AdvancedDrawElement) -> String in element.id }
+                let heightMatches: Bool = drawnCards.first?.rect.height == card.height
+                guard drawnIDs == ["card:0"], heightMatches else { return false }
             } else {
                 let hits = drawPanel(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: now)
                 let layout = remoteSimplePanelLayout(views: views, now: now)
-                let expectedHeights = views.map { $0.data.session == nil ? CGFloat(183) : CGFloat(198) }
-                guard layout.cards.map({ $0.height }) == expectedHeights, zip(views, layout.cards).allSatisfy({ pair in
+                let expectedHeights = views.map { (view: AccountView) -> CGFloat in
+                    view.data.session == nil ? 183 : 198
+                }
+                let cardHeights = layout.cards.map { (card: CGRect) -> CGFloat in card.height }
+                guard cardHeights == expectedHeights else { return false }
+                let hitsMatch: Bool = zip(views, layout.cards).allSatisfy { (pair: (AccountView, CGRect)) -> Bool in
                     let (view, slot) = pair
                     let rect = CGRect(x: slot.minX, y: height - slot.maxY, width: slot.width, height: slot.height)
-                    return hits.contains { $0.id == "open:" + remoteCardActionURL(product: view.product) && $0.rect == rect }
-                }) else { return false }
+                    let expectedID = "open:" + remoteCardActionURL(product: view.product)
+                    return hits.contains { (hit: Hit) -> Bool in hit.id == expectedID && hit.rect == rect }
+                }
+                guard hitsMatch else { return false }
             }
             guard let image = ctx.makeImage(), image.width == width, image.height == pixelsHigh,
                   let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,

@@ -1966,13 +1966,18 @@ private func k346CacheChecks(_ check: C5Check, old: LimitData, success: LimitDat
     codexEntry["accountId"] = codexId
 
     func matchesFreshWeek(_ data: LimitData) -> Bool {
-        data.asOf == C5_NOW && data.weekly == 47 && data.weeklyReset == success.weeklyReset
-            && data.scoped?.name == "Fable" && data.scoped?.percent == 55 && k346WithoutSession(data)
+        let weeklyMatches: Bool = data.weekly == 47
+        let resetMatches: Bool = data.weeklyReset == success.weeklyReset
+        let fablePercentMatches: Bool = data.scoped?.percent == 55
+        let fableMatches: Bool = data.scoped?.name == "Fable" && fablePercentMatches
+        return data.asOf == C5_NOW && weeklyMatches && resetMatches && fableMatches && k346WithoutSession(data)
     }
     func matchesFreshCache(_ cache: [String: Any]) -> Bool {
         guard let claude = cache["claude"] as? [String: Any], let codex = cache["codex"] as? [String: Any] else { return false }
-        return ["session", "sReset", "sessionReported"].allSatisfy { claude[$0] == nil }
-            && matchesFreshWeek(dict2ld(claude)) && NSDictionary(dictionary: codex).isEqual(to: codexEntry)
+        let lacksSessionKeys: Bool = ["session", "sReset", "sessionReported"].allSatisfy { (key: String) -> Bool in
+            claude[key] == nil
+        }
+        return lacksSessionKeys && matchesFreshWeek(dict2ld(claude)) && NSDictionary(dictionary: codex).isEqual(to: codexEntry)
     }
 
     let fm = FileManager.default
@@ -1989,34 +1994,49 @@ private func k346CacheChecks(_ check: C5Check, old: LimitData, success: LimitDat
             previousId: nil, readingId: localId, path: path).data
         let warning = simpleCardStatus(k346View(failedFirst), now: C5_NOW, language: "en")
         let bytesAfterFirstFailure = try Data(contentsOf: url)
-        results.append((failedFirst.session == 23 && failedFirst.sessionReset == aged.sessionReset
-            && failedFirst.asOf == aged.asOf && failedFirst.weekly == 41 && isStale(failedFirst, C5_NOW)
-            && failedFirst.fromCache && failedFirst.pollFailed && !failedFirst.apiFresh
-            && failedFirst.error == "HTTP 503" && warning.showsSnapshotWarning && warning.feedback.action == .retry
-            && remoteAdvancedMetrics(k346View(failedFirst)).contains("session") && bytesAfterFirstFailure == seed,
+        let retainsOldSession: Bool = failedFirst.session == 23
+        let retainsOldWeek: Bool = failedFirst.weekly == 41
+        let retainsOldReset: Bool = failedFirst.sessionReset == aged.sessionReset
+        let retainsOldDate: Bool = failedFirst.asOf == aged.asOf
+        let restoredOldValues: Bool = retainsOldSession && retainsOldWeek && retainsOldReset && retainsOldDate
+        let staleFallback: Bool = isStale(failedFirst, C5_NOW) && failedFirst.fromCache && !failedFirst.apiFresh
+        let showsFailure: Bool = failedFirst.pollFailed && failedFirst.error == "HTTP 503"
+            && warning.showsSnapshotWarning && warning.feedback.action == .retry
+        let keepsSessionMetric: Bool = remoteAdvancedMetrics(k346View(failedFirst)).contains("session")
+        let cacheUnchangedOnFirstFailure: Bool = bytesAfterFirstFailure == seed
+        let failedFirstOK: Bool = restoredOldValues && staleFallback && showsFailure
+            && keepsSessionMetric && cacheUnchangedOnFirstFailure
+        results.append((failedFirstOK,
             "K346-08 failure before replacement keeps the old disk snapshot and its warning"))
         let selected = cacheQuotaCompletion("claude", response: success, previous: failedFirst,
             previousId: localId, readingId: localId, path: path)
         let updatedCache = loadQuotaCache(path: path) ?? [:]
         let updatedBytes = try Data(contentsOf: url)
-        results.append((selected.id == localId && selected.data.apiFresh && !selected.data.fromCache
-            && matchesFreshWeek(selected.data) && matchesFreshCache(updatedCache),
+        let selectedFresh: Bool = selected.id == localId && selected.data.apiFresh && !selected.data.fromCache
+        let wroteFresh: Bool = matchesFreshWeek(selected.data) && matchesFreshCache(updatedCache)
+        results.append((selectedFresh && wroteFresh,
             "K346-09 live cache writer replaces the entire Claude snapshot and preserves the Codex entry"))
         let failedAfter = cacheQuotaCompletion("claude", response: failure, previous: selected.data,
             previousId: selected.id, readingId: localId, path: path).data
         let bytesAfterFailure = try Data(contentsOf: url)
-        results.append((failedAfter.fromCache && failedAfter.pollFailed && failedAfter.error == "HTTP 503"
-            && matchesFreshWeek(failedAfter) && bytesAfterFailure == updatedBytes,
+        let failedWithNewValues: Bool = failedAfter.fromCache && failedAfter.pollFailed && failedAfter.error == "HTTP 503"
+        let keptNewValues: Bool = matchesFreshWeek(failedAfter) && bytesAfterFailure == updatedBytes
+        results.append((failedWithNewValues && keptNewValues,
             "K346-10 failure after replacement neither restores the session nor rewrites the cache"))
         let restarted = ReaderLocalSnapshot()
         let restored = restarted.restore(cache: loadQuotaCache(path: path) ?? [:])
         let restoredIds = restarted.snapshot().ids
         let afterRestart = cacheQuotaCompletion("claude", response: failure, previous: restored.0,
             previousId: restoredIds["claude"], readingId: localId, path: path).data
-        results.append((restored.0.fromCache && restored.1.session == 31 && restored.1.weekly == 64
-            && restoredIds == ["claude": localId, "codex": codexId] && matchesFreshWeek(restored.0)
-            && afterRestart.fromCache && afterRestart.pollFailed && afterRestart.error == "HTTP 503"
-            && matchesFreshWeek(afterRestart),
+        let codexSessionRestored: Bool = restored.1.session == 31
+        let codexWeekRestored: Bool = restored.1.weekly == 64
+        let idsRestored: Bool = restoredIds == ["claude": localId, "codex": codexId]
+        let claudeRestored: Bool = restored.0.fromCache && matchesFreshWeek(restored.0)
+        let restartFailureReported: Bool = afterRestart.fromCache && afterRestart.pollFailed && afterRestart.error == "HTTP 503"
+        let restartKeepsNewWeek: Bool = matchesFreshWeek(afterRestart)
+        let restartOK: Bool = codexSessionRestored && codexWeekRestored && idsRestored
+            && claudeRestored && restartFailureReported && restartKeepsNewWeek
+        results.append((restartOK,
             "K346-11 real startup restore and next failed poll keep the new snapshot without a session"))
 
         // The preview path uses applyCache with the same on-disk format.
@@ -2030,9 +2050,13 @@ private func k346CacheChecks(_ check: C5Check, old: LimitData, success: LimitDat
         claude = failure
         codex = LimitData()
         applyCache(&claude, &codex, path: path)
-        results.append((usedOld && matchesFreshCache(appliedCache)
-            && claude.fromCache && claude.pollFailed && matchesFreshWeek(claude)
-            && codex.fromCache && codex.session == 31 && codex.weekly == 64 && codex.resetCredits == 2,
+        let appliedFresh: Bool = matchesFreshCache(appliedCache)
+        let appliedClaudeFallback: Bool = claude.fromCache && claude.pollFailed && matchesFreshWeek(claude)
+        let codexSessionKept: Bool = codex.session == 31
+        let codexWeekKept: Bool = codex.weekly == 64
+        let codexCreditsKept: Bool = codex.resetCredits == 2
+        let appliedCodexFallback: Bool = codex.fromCache && codexSessionKept && codexWeekKept && codexCreditsKept
+        results.append((usedOld && appliedFresh && appliedClaudeFallback && appliedCodexFallback,
             "K346-34 applyCache replaces the Claude entry and falls back to the latest on-disk data"))
         try fm.removeItem(at: directory)
     } catch {
@@ -2064,12 +2088,19 @@ private func k346HistoryChecks(_ check: C5Check, old: LimitData, weekly: LimitDa
     reloaded.load(now: now)
     let local = reloaded.samples("claude", acct: account, since: .distantPast)
     let remote = reloaded.samples("claude", acct: label, since: .distantPast)
-    let removed = (try? fm.removeItem(at: directory)) != nil
-    check(removed && local.count == 2 && local.first?.session == 23 && remote.count == 1
-          && [local.last, remote.first].allSatisfy { sample in
-              sample?.weekly == 47 && sample?.scoped == 55 && sample?.scopedName == "Fable"
-                  && sample?.session == nil && sample?.sessionReset == nil
-          }, "K346-33 new local and gist history entries omit the session and keep the earlier sample")
+    let removed: Bool = (try? fm.removeItem(at: directory)) != nil
+    let expectedCounts: Bool = local.count == 2 && remote.count == 1
+    let earlierSessionKept: Bool = local.first?.session == 23
+    let latestSamples: [UsageSample?] = [local.last, remote.first]
+    let latestReadingsMatch: Bool = latestSamples.allSatisfy { (sample: UsageSample?) -> Bool in
+        let weekMatches: Bool = sample?.weekly == 47
+        let fablePercentMatches: Bool = sample?.scoped == 55
+        let fableNameMatches: Bool = sample?.scopedName == "Fable"
+        let sessionAbsent: Bool = sample?.session == nil && sample?.sessionReset == nil
+        return weekMatches && fablePercentMatches && fableNameMatches && sessionAbsent
+    }
+    let historyMatches: Bool = removed && expectedCounts && earlierSessionKept && latestReadingsMatch
+    check(historyMatches, "K346-33 new local and gist history entries omit the session and keep the earlier sample")
 }
 
 private func k346GistChecks(_ check: C5Check, old: LimitData, reported: LimitData,
@@ -2103,27 +2134,38 @@ private func k346GistChecks(_ check: C5Check, old: LimitData, reported: LimitDat
     }
     let newerAt = now.addingTimeInterval(-60), newer = gist(at: newerAt)
     let selected = resolve(old, newer)
-    check(selected.count == 1 && selected.first.map {
-        $0.isLocal && $0.label == label && $0.data.source?.machineId == "k346-vps"
-            && $0.data.asOf == newerAt && $0.data.weekly == 47 && $0.data.scoped?.percent == 55
-            && k346WithoutSession($0.data) && remoteAdvancedMetrics($0) == ["scoped", "weekly"]
-    } == true, "K346-12 newer gist for the same account removes the local session and reset")
+    let selectedMatches: Bool = selected.first.map { (view: AccountView) -> Bool in
+        let sameAccount: Bool = view.isLocal && view.label == label
+        let newerPeer: Bool = view.data.source?.machineId == "k346-vps" && view.data.asOf == newerAt
+        let weekMatches: Bool = view.data.weekly == 47
+        let fableMatches: Bool = view.data.scoped?.percent == 55
+        let visibleMetricsMatch: Bool = remoteAdvancedMetrics(view) == ["scoped", "weekly"]
+        return sameAccount && newerPeer && weekMatches && fableMatches
+            && k346WithoutSession(view.data) && visibleMetricsMatch
+    } == true
+    check(selected.count == 1 && selectedMatches, "K346-12 newer gist for the same account removes the local session and reset")
     var oldReported = reported; oldReported.asOf = old.asOf
-    check(oldReported.sessionReportedWithoutUsage && resolve(oldReported, newer).first.map {
-        $0.isLocal && $0.data.asOf == newerAt && k346WithoutSession($0.data)
-    } == true, "K346-13 newer gist also clears the local session-without-usage flag")
+    let reportedReplaced: Bool = resolve(oldReported, newer).first.map { (view: AccountView) -> Bool in
+        view.isLocal && view.data.asOf == newerAt && k346WithoutSession(view.data)
+    } == true
+    check(oldReported.sessionReportedWithoutUsage && reportedReplaced, "K346-13 newer gist also clears the local session-without-usage flag")
     var ownWeek = weekly; ownWeek.asOf = newerAt
     let older = gist(at: now.addingTimeInterval(-900), session: 81)
     let stillLocal = resolve(ownWeek, older)
-    check(older.accounts?.first?.windows?.session?.pct == 81 && stillLocal.count == 1 && stillLocal.first.map {
-        $0.isLocal && $0.data.source == nil && $0.data.asOf == newerAt && k346WithoutSession($0.data)
-    } == true, "K346-14 older gist with a session cannot restore the row")
+    let olderHasSession: Bool = older.accounts?.first?.windows?.session?.pct == 81
+    let localWeekKept: Bool = stillLocal.first.map { (view: AccountView) -> Bool in
+        view.isLocal && view.data.source == nil && view.data.asOf == newerAt && k346WithoutSession(view.data)
+    } == true
+    check(olderHasSession && stillLocal.count == 1 && localWeekKept, "K346-14 older gist with a session cannot restore the row")
     let onlyVPS = resolve(empty, newer, hasLocalIdentity: false)
-    check(onlyVPS.count == 1 && onlyVPS.first.map {
-        !$0.isLocal && $0.data.source?.machineId == "k346-vps" && $0.data.weekly == 47
-            && $0.data.scoped?.percent == 55 && k346WithoutSession($0.data)
-            && remoteAdvancedMetrics($0) == ["scoped", "weekly"]
-    } == true, "K346-15 VPS-only Claude shows weekly and Fable without a session")
+    let vpsWeekMatches: Bool = onlyVPS.first.map { (view: AccountView) -> Bool in
+        let fromVPS: Bool = !view.isLocal && view.data.source?.machineId == "k346-vps"
+        let weekMatches: Bool = view.data.weekly == 47
+        let fableMatches: Bool = view.data.scoped?.percent == 55
+        let visibleMetricsMatch: Bool = remoteAdvancedMetrics(view) == ["scoped", "weekly"]
+        return fromVPS && weekMatches && fableMatches && k346WithoutSession(view.data) && visibleMetricsMatch
+    } == true
+    check(onlyVPS.count == 1 && vpsWeekMatches, "K346-15 VPS-only Claude shows weekly and Fable without a session")
 
     // Observe the alarm decisions through their RAM baselines with playback disabled.
     // The same local sample must qualify for both alerts when no peer supplants it.
@@ -2148,8 +2190,10 @@ private func k346GistChecks(_ check: C5Check, old: LimitData, reported: LimitDat
         let stayedAsleep = !peerActivity.observe(product: "claude", label: peer.label, data: peer.data,
             state: &poll, now: now.timeIntervalSince1970, baseline: baseline) && poll.interval == 3600
         let metrics = autoReadingValues(peer.data)
-        check(stayedAsleep && Set(metrics.keys) == ["weekly", "model:Fable"]
-              && metrics["weekly"]?.used == 47 && metrics["model:Fable"]?.used == 55,
+        let peerMetricsMatch: Bool = Set(metrics.keys) == ["weekly", "model:Fable"]
+        let peerWeekMatches: Bool = metrics["weekly"]?.used == 47
+        let peerFableMatches: Bool = metrics["model:Fable"]?.used == 55
+        check(stayedAsleep && peerMetricsMatch && peerWeekMatches && peerFableMatches,
               "K346-29 a weekly-only peer contributes week and Fable without session activity")
     } else {
         check(false, "K346-29 missing peer Auto candidate")
@@ -2158,9 +2202,10 @@ private func k346GistChecks(_ check: C5Check, old: LimitData, reported: LimitDat
     var signedOut = onlyVPS.first ?? k346View(reported)
     signedOut.data.sessionReportedWithoutUsage = true
     let presented = remotePresentationView(signedOut, sync: ReaderSyncState(phase: .off), now: now)
-    check(!presented.isLocal && presented.state == .signedOut
-          && !presented.data.hasSessionWindow && presented.data.sessionReset == nil
-          && presented.data.weekly == nil && presented.data.scoped == nil,
+    let remoteSignedOut: Bool = !presented.isLocal && presented.state == .signedOut
+    let sessionCleared: Bool = !presented.data.hasSessionWindow && presented.data.sessionReset == nil
+    let weeklyCleared: Bool = presented.data.weekly == nil && presented.data.scoped == nil
+    check(remoteSignedOut && sessionCleared && weeklyCleared,
           "K346-30 signing out of sync clears the remote session flag along with quota values")
     k346HistoryChecks(check, old: old, weekly: weekly, peer: newer, label: label)
 }
@@ -2184,9 +2229,12 @@ private func k346PeerSessionGap(_ check: C5Check, old: LimitData) {
         state: &control, now: start.timeIntervalSince1970)
     let continuousWoke = continuous.observe(product: "claude", label: label, data: returned,
         state: &control, now: start.timeIntervalSince1970 + 600)
-    check(first.session == 23 && first.weekly == 47 && first.sessionReset != nil
-          && !firstWoke && !gapWoke && !returnedWoke && poll.interval == 3600
-          && continuousWoke && control.interval == 900,
+    let firstSessionMatches: Bool = first.session == 23
+    let firstWeekMatches: Bool = first.weekly == 47
+    let baselineMatches: Bool = firstSessionMatches && firstWeekMatches && first.sessionReset != nil
+    let stayedAsleep: Bool = !firstWoke && !gapWoke && !returnedWoke && poll.interval == 3600
+    let controlWoke: Bool = continuousWoke && control.interval == 900
+    check(baselineMatches && stayedAsleep && controlWoke,
           "K346-35 peer Auto forgets the old session across a weekly-only reading")
 }
 
@@ -2221,13 +2269,18 @@ private func k346PresentationChecks(_ check: C5Check, weekly: LimitData, old: Li
         let view = k346View(data), rows = k346Rows(view)
         let layout = remoteSimplePanelLayout(views: [view], now: now)
         let status = simpleCardStatus(view, now: now, language: "en")
-        check(limitShowsSessionRow(product: "claude", data: data)
-              && remoteAdvancedMetrics(view) == ["session", "weekly"]
-              && rows.compactMap { $0.limit?.id } == ["session", "weekly"]
-              && rows.first?.kind == .inactive && rows.first?.limit?.used == nil
-              && pctText(data.session) == "—" && remoteAdvancedNoticeLines(view, now: now) == notices
-              && layout.cards.first?.height == 183 && status.showsSnapshotWarning
-              && status.feedback.action == action && status.feedback.status == copy && status.feedback.dataAt == nil,
+        let expectedRows: [String] = ["session", "weekly"]
+        let actualRows = rows.compactMap { (row: AdvRow) -> String? in row.limit?.id }
+        let placeholderMatches: Bool = limitShowsSessionRow(product: "claude", data: data)
+            && remoteAdvancedMetrics(view) == expectedRows && actualRows == expectedRows
+        let sessionInactive: Bool = rows.first?.kind == .inactive && rows.first?.limit?.used == nil
+        let sessionIsDash: Bool = pctText(data.session) == "—"
+        let noticesMatch: Bool = remoteAdvancedNoticeLines(view, now: now) == notices
+        let heightMatches: Bool = layout.cards.first?.height == 183
+        let feedbackMatches: Bool = status.feedback.action == action && status.feedback.status == copy
+            && status.feedback.dataAt == nil
+        let layoutMatches: Bool = noticesMatch && heightMatches && status.showsSnapshotWarning
+        check(placeholderMatches && sessionInactive && sessionIsDash && layoutMatches && feedbackMatches,
               name + " keeps its 3.4.5 placeholder, height and action")
     }
     let disabled = LimitData(present: false)
@@ -2248,19 +2301,31 @@ private func k346PresentationChecks(_ check: C5Check, weekly: LimitData, old: Li
     let codexRows = k346Rows(codex), codexFullRows = k346Rows(codexWithWindow)
     let codexCompact = remoteSimplePanelLayout(views: [codex], now: now)
     let codexFull = remoteSimplePanelLayout(views: [codexWithWindow], now: now)
-    check(remoteAdvancedMetrics(codex) == ["weekly"] && remoteAdvancedMetrics(codexWithWindow) == ["session", "weekly"]
-          && codexRows.compactMap { $0.limit?.id } == ["weekly"]
-          && codexFullRows.compactMap { $0.limit?.id } == ["weekly", "session"]
-          && codexFullRows.first { $0.limit?.id == "session" }?.limit?.used == 23
-          && [codexRows, codexFullRows].allSatisfy { $0.last?.kind == .credits && $0.last?.credits == 2 }
-          && codexCompact.cards.first?.height == 168 && codexFull.cards.first?.height == 183
-          && codexCompact.windowHeight == 302 && codexFull.windowHeight == 317,
+    let modelMetricsMatch: Bool = remoteAdvancedMetrics(codex) == ["weekly"]
+        && remoteAdvancedMetrics(codexWithWindow) == ["session", "weekly"]
+    let compactRowIDs = codexRows.compactMap { (row: AdvRow) -> String? in row.limit?.id }
+    let fullRowIDs = codexFullRows.compactMap { (row: AdvRow) -> String? in row.limit?.id }
+    let drawnRowsMatch: Bool = compactRowIDs == ["weekly"] && fullRowIDs == ["weekly", "session"]
+    let sessionRow = codexFullRows.first { (row: AdvRow) -> Bool in row.limit?.id == "session" }
+    let sessionMatches: Bool = sessionRow?.limit?.used == 23
+    let creditsMatch: Bool = [codexRows, codexFullRows].allSatisfy { (rows: [AdvRow]) -> Bool in
+        let hasCreditsRow: Bool = rows.last?.kind == .credits
+        let creditsCountMatches: Bool = rows.last?.credits == 2
+        return hasCreditsRow && creditsCountMatches
+    }
+    let compactHeightMatches: Bool = codexCompact.cards.first?.height == 168
+    let fullHeightMatches: Bool = codexFull.cards.first?.height == 183
+    let windowHeightsMatch: Bool = codexCompact.windowHeight == 302 && codexFull.windowHeight == 317
+    let codexGeometryMatches: Bool = compactHeightMatches && fullHeightMatches && windowHeightsMatch
+    check(modelMetricsMatch && drawnRowsMatch && sessionMatches && creditsMatch && codexGeometryMatches,
           "K346-23 Codex keeps its Advanced rows and credits while Simple compacts by 15pt")
     let claudeCompact = remoteSimplePanelLayout(views: [claude], now: now)
     let claudeFull = remoteSimplePanelLayout(views: [claudeWithWindow], now: now)
-    check(claudeCompact.cards == [CGRect(x: 16, y: 58, width: 328, height: 183)]
-          && claudeFull.cards == [CGRect(x: 16, y: 58, width: 328, height: 198)]
-          && claudeCompact.windowHeight == 317 && claudeFull.windowHeight == 332,
+    let expectedCompactCards: [CGRect] = [CGRect(x: 16, y: 58, width: 328, height: 183)]
+    let expectedFullCards: [CGRect] = [CGRect(x: 16, y: 58, width: 328, height: 198)]
+    let claudeCardsMatch: Bool = claudeCompact.cards == expectedCompactCards && claudeFull.cards == expectedFullCards
+    let claudeHeightsMatch: Bool = claudeCompact.windowHeight == 317 && claudeFull.windowHeight == 332
+    check(claudeCardsMatch && claudeHeightsMatch,
           "K346-24 a single Simple Claude card and panel shrink by 15pt without a session")
     var failedWeek = claude; failedWeek.data.pollFailed = true
     let warningLayout = remoteSimplePanelLayout(views: [failedWeek], now: now)
@@ -2269,10 +2334,12 @@ private func k346PresentationChecks(_ check: C5Check, weekly: LimitData, old: Li
           && warningLayout.cards == claudeFull.cards && warningLayout.windowHeight == claudeFull.windowHeight,
           "K346-32 a failed poll keeps room for the Simple snapshot warning")
     let mixed = remoteSimplePanelLayout(views: [claude, codexWithWindow, codex], now: now)
-    check(mixed.cards == [CGRect(x: 16, y: 58, width: 158, height: 183),
-                          CGRect(x: 186, y: 58, width: 158, height: 198),
-                          CGRect(x: 16, y: 268, width: 328, height: 183)]
-          && mixed.windowHeight == 527 && mixed.intervalRect.minY >= 451,
+    let expectedMixedCards: [CGRect] = [CGRect(x: 16, y: 58, width: 158, height: 183),
+                                       CGRect(x: 186, y: 58, width: 158, height: 198),
+                                       CGRect(x: 16, y: 268, width: 328, height: 183)]
+    let mixedCardsMatch: Bool = mixed.cards == expectedMixedCards
+    let mixedFooterFits: Bool = mixed.windowHeight == 527 && mixed.intervalRect.minY >= 451
+    check(mixedCardsMatch && mixedFooterFits,
           "K346-25 mixed Simple row advances by the taller card and preserves the next-row gap")
 
     let font = CTFontCreateWithName("Menlo" as CFString, 12, nil)
@@ -2297,11 +2364,14 @@ private func k346PresentationChecks(_ check: C5Check, weekly: LimitData, old: Li
 
     var auto = AutoPollState()
     auto.observe(old, now: old.asOf?.timeIntervalSince1970 ?? 0)
-    let previouslyObservedSession = auto.readings["session"]?.used == 23
+    let previouslyObservedSession: Bool = auto.readings["session"]?.used == 23
     auto.observe(weekly, now: now.timeIntervalSince1970)
-    check(previouslyObservedSession && !auto.failed && auto.interval != 900
-          && Set(auto.readings.keys) == ["weekly", "model:Fable"]
-          && auto.readings["weekly"]?.used == 47 && auto.readings["model:Fable"]?.used == 55,
+    let localAutoStayedAsleep: Bool = !auto.failed && auto.interval != 900
+    let localMetricsMatch: Bool = Set(auto.readings.keys) == ["weekly", "model:Fable"]
+    let localWeekMatches: Bool = auto.readings["weekly"]?.used == 47
+    let localFableMatches: Bool = auto.readings["model:Fable"]?.used == 55
+    let localAutoReadingsMatch: Bool = localMetricsMatch && localWeekMatches && localFableMatches
+    check(previouslyObservedSession && localAutoStayedAsleep && localAutoReadingsMatch,
           "K346-28 local Auto replaces its metric set when the session disappears")
 }
 
@@ -2348,17 +2418,26 @@ private func k346ClaudeSessions(_ check: C5Check) {
     let modelOnly = fetch(["limits": [fable]])
     func preservesWeekAndModel(_ data: LimitData) -> Bool {
         let rows = k346Rows(k346View(data))
-        return data.apiFresh && data.error == nil && data.weekly == 47
-            && data.scoped?.name == "Fable" && data.scoped?.percent == 55
-            && k346WithoutSession(data) && remoteAdvancedMetrics(k346View(data)) == ["scoped", "weekly"]
-            && rows.compactMap { $0.limit?.id } == ["scoped", "weekly"]
-            && rows.compactMap { $0.limit?.pace?.used } == [55, 47]
+        let fresh: Bool = data.apiFresh && data.error == nil
+        let weekMatches: Bool = data.weekly == 47
+        let fablePercentMatches: Bool = data.scoped?.percent == 55
+        let fableMatches: Bool = data.scoped?.name == "Fable" && fablePercentMatches
+        let expectedRows: [String] = ["scoped", "weekly"]
+        let expectedUsage: [Double] = [55, 47]
+        let rowIDs = rows.compactMap { (row: AdvRow) -> String? in row.limit?.id }
+        let rowUsage = rows.compactMap { (row: AdvRow) -> Double? in row.limit?.pace?.used }
+        let advancedMatches: Bool = remoteAdvancedMetrics(k346View(data)) == expectedRows
+            && rowIDs == expectedRows && rowUsage == expectedUsage
+        return fresh && weekMatches && fableMatches && advancedMatches && k346WithoutSession(data)
     }
     check(preservesWeekAndModel(weekly), "K346-01 null five_hour keeps 47% weekly and 55% Fable without a session")
     check(preservesWeekAndModel(omitted), "K346-02 absent five_hour keeps weekly and Fable without a session")
-    check(modelOnly.apiFresh && modelOnly.error == nil && modelOnly.weekly == nil
-          && modelOnly.scoped?.name == "Fable" && modelOnly.scoped?.percent == 55
-          && k346WithoutSession(modelOnly) && remoteAdvancedMetrics(k346View(modelOnly)) == ["scoped", "weekly"],
+    let modelIsFresh: Bool = modelOnly.apiFresh && modelOnly.error == nil
+    let modelFablePercentMatches: Bool = modelOnly.scoped?.percent == 55
+    let modelFableMatches: Bool = modelOnly.scoped?.name == "Fable" && modelFablePercentMatches
+    let noReportedWeek: Bool = modelOnly.weekly == nil
+    let modelRowsMatch: Bool = remoteAdvancedMetrics(k346View(modelOnly)) == ["scoped", "weekly"]
+    check(modelIsFresh && modelFableMatches && noReportedWeek && modelRowsMatch && k346WithoutSession(modelOnly),
           "K346-03 a lone model limit is a reading with no session placeholder")
     let reset = fmt.string(from: sessionReset)
     let resetOnly = fetch(["five_hour": ["resets_at": reset], "limits": [week]])
@@ -2367,24 +2446,35 @@ private func k346ClaudeSessions(_ check: C5Check) {
     let flatZero = fetch(["five_hour": ["utilization": 0, "resets_at": reset], "limits": [week]])
     let listedZero = fetch(["five_hour": NSNull(), "limits": [week, ["kind": "session", "percent": 0, "resets_at": reset]]])
     func showsZero(_ data: LimitData) -> Bool {
-        data.apiFresh && data.session == 0 && data.sessionReset == sessionReset && !data.sessionReportedWithoutUsage
-            && limitShowsSessionRow(product: "claude", data: data)
+        let sessionIsZero: Bool = data.session == 0
+        let sessionResetMatches: Bool = data.sessionReset == sessionReset
+        let liveSessionMatches: Bool = data.apiFresh && sessionIsZero && sessionResetMatches && !data.sessionReportedWithoutUsage
+        let sessionRowVisible: Bool = limitShowsSessionRow(product: "claude", data: data)
             && remoteAdvancedMetrics(k346View(data)) == ["session", "weekly"]
-            && k346Rows(k346View(data)).first?.limit?.used == 0 && pctText(data.session) == "0%"
+        let firstRow = k346Rows(k346View(data)).first
+        let rowIsZero: Bool = firstRow?.limit?.used == 0
+        let showsZeroPercent: Bool = pctText(data.session) == "0%"
+        return liveSessionMatches && sessionRowVisible && rowIsZero && showsZeroPercent
     }
     check(showsZero(flatZero), "K346-04 flat five_hour utilization zero is a real 0% session")
     check(showsZero(listedZero), "K346-05 structured session percent zero is a real 0% session")
     let reported = fetch(["limits": [week, ["kind": "session", "resets_at": reset]]])
     let reportedRow = k346Rows(k346View(reported)).first
-    check(reported.apiFresh && reported.weekly == 47 && reported.sessionReportedWithoutUsage
-          && reported.session == nil && reported.sessionReset == sessionReset
-          && remoteAdvancedMetrics(k346View(reported)) == ["session", "weekly"]
-          && reportedRow?.limit?.id == "session" && reportedRow?.limit?.used == nil && pctText(reported.session) == "—",
+    let reportedWeekMatches: Bool = reported.weekly == 47
+    let liveWeekMatches: Bool = reported.apiFresh && reportedWeekMatches
+    let reportedSessionMatches: Bool = reported.sessionReportedWithoutUsage
+        && reported.session == nil && reported.sessionReset == sessionReset
+    let reportedRowsMatch: Bool = remoteAdvancedMetrics(k346View(reported)) == ["session", "weekly"]
+    let reportedRowIsEmpty: Bool = reportedRow?.limit?.id == "session" && reportedRow?.limit?.used == nil
+    let reportedDashMatches: Bool = pctText(reported.session) == "—"
+    check(liveWeekMatches && reportedSessionMatches && reportedRowsMatch && reportedRowIsEmpty && reportedDashMatches,
           "K346-06 structured session without a percent keeps its row and dash")
     let restored = k346CacheRoundTrip(reported)
-    check(restored.fromCache && restored.weekly == 47 && restored.sessionReportedWithoutUsage
-          && restored.session == nil && restored.sessionReset == sessionReset
-          && remoteAdvancedMetrics(k346View(restored)) == ["session", "weekly"],
+    let restoredWeekMatches: Bool = restored.weekly == 47
+    let restoredSessionMatches: Bool = restored.sessionReportedWithoutUsage
+        && restored.session == nil && restored.sessionReset == sessionReset
+    let restoredRowsMatch: Bool = remoteAdvancedMetrics(k346View(restored)) == ["session", "weekly"]
+    check(restored.fromCache && restoredWeekMatches && restoredSessionMatches && restoredRowsMatch,
           "K346-07 cache serialization and startup restore preserve the reported session flag")
 
     let old = fetch(["five_hour": ["utilization": 23, "resets_at": reset], "limits": [week, fable]],
