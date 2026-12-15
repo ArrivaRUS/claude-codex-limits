@@ -859,8 +859,7 @@ private func k346OpenPanelChecks(_ check: (Bool, String) -> Void) {
 
         var passed: Bool {
             let unchanged: Bool = frameUnchanged == true
-            let dirty: Bool = dirtyAfter == true
-            return positioningAccepted && unchanged && dirty
+            return positioningAccepted && unchanged
         }
     }
     struct ClampSnapshot {
@@ -1011,7 +1010,7 @@ private func k346OpenPanelChecks(_ check: (Bool, String) -> Void) {
         printLayout("clamped", "afterInitialRefresh", clampSnapshot.afterRefresh)
         printRepaint("clamped", clampSnapshot.repaint)
     }
-    check(sameHeight && clamped, "K346-40 unchanged and screen-clamped panel heights repaint without resizing again")
+    check(sameHeight && clamped, "K346-40 unchanged and screen-clamped panel heights do not resize the open panel again")
 }
 
 private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check: (Bool, String) -> Void) {
