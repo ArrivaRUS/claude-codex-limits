@@ -2487,6 +2487,46 @@ private func k346ClaudeSessions(_ check: C5Check) {
     k346WeeklyPanelHeightCheck(check)
 }
 
+private func k346PublishedMachineDisappears(file: String, machineID: String, now: Date) -> Bool {
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-reader-" + UUID().uuidString)
+    do { try fm.createDirectory(at: directory, withIntermediateDirectories: false) }
+    catch { return false }
+    defer { try? fm.removeItem(at: directory) }
+    var readAt: Date = now.addingTimeInterval(-2)
+    let defaults = MemorySelfTestDefaults()
+    let gistID = "k346-reader-fixture"
+    defaults.set("fixture", forKey: "syncLogin")
+    defaults.set(gistID, forKey: "syncGistId")
+    defaults.set(readAt, forKey: "syncDiscoveredAt")
+    let files: [String: Any] = ["machine-\(machineID).json": ["content": file]]
+    let gist: [String: Any] = ["id": gistID, "public": false, "files": files]
+    guard let bytes = try? JSONSerialization.data(withJSONObject: gist) else { return false }
+    let http = SelfTestHTTP { (call: SelfTestHTTP.Call) -> SyncHTTPResult in
+        let expectedURL = "https://api.github.com/gists/" + gistID
+        guard call.method == "GET", call.url == expectedURL else { return (599, nil, nil, [:]) }
+        return (200, bytes, nil, [:])
+    }
+    let keychain = SelfTestKeychainStore("fixture-token")
+    let sync = GitHubSync(transport: http.transport, keychain: ScriptedSyncKeychain(store: keychain),
+        defaults: defaults, remotePath: directory.appendingPathComponent("cache.json").path,
+        machineId: "k346-reader", clock: { () -> Date in readAt })
+    let first = sync.syncSynchronously(mode: .readOnly)
+    let initialUI = sync.ui
+    let initialNames = initialUI.machines.filter { (machine: SyncMachine) -> Bool in !machine.isSelf }
+    let initiallyListed: Bool = initialNames.count == 1 && initialNames.first?.name == machineID
+    let initialHeight: CGFloat = k346PublishedMachineSettingsHeight(initialUI, now: readAt)
+    readAt = now
+    let second = sync.syncSynchronously(mode: .readOnly)
+    let finalUI = sync.ui
+    let missingFromUI: Bool = finalUI.machines.count == 1 && finalUI.machines.first?.isSelf == true
+    let finalHeight: CGFloat = k346PublishedMachineSettingsHeight(finalUI, now: readAt)
+    let heightShrank: Bool = initialHeight - finalHeight == 30
+    let readBoth: Bool = first.readable && second.readable && http.calls.count == 2
+    let finalCacheEmpty: Bool = sync.remoteSnapshot().machines.isEmpty
+    return readBoth && initiallyListed && missingFromUI && heightShrank && finalCacheEmpty
+}
+
 private func k346MachineAgeChecks(_ check: C5Check) {
     let now: Date = C5_NOW
     let day: String = dayKey(now)
@@ -2531,7 +2571,7 @@ private func k346MachineAgeChecks(_ check: C5Check) {
         filename(edgeID): file(edgeID, updated: boundary, label: sharedLabel, millionInput: 1),
         filename(agedID): file(agedID, updated: agedAt, label: sharedLabel, millionInput: 4, includeCodex: true, captions: agedCaptions),
         filename(undatedID): file(undatedID, updated: nil, label: undatedLabel, millionInput: 2),
-        filename(ownID): file(ownID, updated: now.addingTimeInterval(-20 * 86_400), label: ownLabel, millionInput: 8, captions: ownCaptions)
+        filename(ownID): file(ownID, updated: now.addingTimeInterval(-46 * 86_400), label: ownLabel, millionInput: 8, captions: ownCaptions)
     ]
     let expectedMachines: Set<String> = [edgeID, undatedID]
     let cache = mergeV11(files, excluding: ownID, now: now)
@@ -2551,7 +2591,7 @@ private func k346MachineAgeChecks(_ check: C5Check) {
     let agedCaptionDropped: Bool = cache.captions?[agedLabel] == nil
     let ownUsageNotMerged: Bool = !machineIDs.contains(ownID) && !recordIDs.contains(ownID) && claudeTotalMatches
     check(ownCaptionKept && agedCaptionDropped && ownUsageNotMerged,
-          "K346-42 an old own file supplies captions without duplicating its machine, days or accounts")
+          "K346-42 a 46-day-old own file supplies captions without duplicating its machine, days or accounts")
 
     let none = LimitData(present: false)
     let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
@@ -2574,8 +2614,11 @@ private func k346MachineAgeChecks(_ check: C5Check) {
     let cardsMatch: Bool = Set(cardLabels) == keptLabels
     let settingsMatch: Bool = Set(settingsLabels) == keptLabels
     let sourcesMatch: Bool = sharedSources(withoutAged) == [edgeID]
-    check(machinesMatch && cardsMatch && settingsMatch && sourcesMatch,
-          "K346-43 excluded machine is absent from the Settings list model, account cards and shared card sources")
+    let agedFile: String = files[filename(agedID)] ?? ""
+    let uiUpdated: Bool = k346PublishedMachineDisappears(file: agedFile, machineID: agedID, now: now)
+    let resolvedCardsMatch: Bool = cardsMatch && settingsMatch && sourcesMatch
+    check(machinesMatch && resolvedCardsMatch && uiUpdated,
+          "K346-43 a repeated read removes the published machine row, shrinks Settings and removes the aged account and source")
 
     func history(_ cache: SyncRemoteCache, _ frame: RemoteAccountFrame) -> (UsageIndex, [HistorySubscription], Double?) {
         let index = historyUsageIndex(local: UsageIndex(), remote: cache)
@@ -2614,18 +2657,21 @@ private func k346MachineAgeChecks(_ check: C5Check) {
     let codexUsageReturned: Bool = freshHistory.0.days["codex"]?[day]?[codexModel]?.input == 3_000_000
     let moneyReturned: Bool = freshHistory.2 == 14
     let displayReturned: Bool = machineReturned && sourcesReturned && cardReturned
-    check(displayReturned && usageReturned && codexUsageReturned && moneyReturned,
-          "K346-46 fresh updated brings back the same machine, sources, account and spend")
+    let heartbeatRetainsMachine: Bool = k346PublisherHeartbeatKeepsMachine()
+    let historyReturned: Bool = usageReturned && codexUsageReturned && moneyReturned
+    check(displayReturned && historyReturned && heartbeatRetainsMachine,
+          "K346-46 fresh updated restores machine data and a real heartbeat PATCH keeps the publisher visible at day 15")
 }
 
 private func k346OwnWriterRetention(_ check: C5Check) {
     let now: Date = C5_NOW
     let day20 = dayKey(now.addingTimeInterval(-20 * 86_400))
     let day44 = dayKey(now.addingTimeInterval(-44 * 86_400))
+    let day45 = dayKey(now.addingTimeInterval(-45 * 86_400))
     let day46 = dayKey(now.addingTimeInterval(-46 * 86_400))
     let model = "claude-sonnet-4-6"
     var index = UsageIndex()
-    for day in [day20, day44, day46] {
+    for day in [day20, day44, day45, day46] {
         index.add("claude", day, model, DayModelUsage(input: 20, turns: 1))
     }
     func publishedDays() -> Set<String> {
@@ -2642,8 +2688,80 @@ private func k346OwnWriterRetention(_ check: C5Check) {
         else { return [] }
         return Set(days.keys)
     }
-    let expected: Set<String> = [day20, day44]
-    check(publishedDays() == expected, "K346-47 own writer keeps days older than 14 and filters with its 45-day cutoff")
+    let expected: Set<String> = [day20, day44, day45]
+    check(publishedDays() == expected, "K346-47 own writer keeps day 45 and drops day 46")
+}
+
+private func k346StartupCacheChecks(_ check: (Bool, String) -> Void) {
+    struct Scenario {
+        let id: String
+        let updated: Date?
+        let keep: Bool
+    }
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let ownID = "k346-startup-own", peerID = "k346-startup-peer"
+    let exact = now.addingTimeInterval(-14 * 86_400)
+    let scenarios = [
+        Scenario(id: peerID, updated: exact.addingTimeInterval(-1), keep: false),
+        Scenario(id: peerID, updated: exact, keep: true),
+        Scenario(id: peerID, updated: nil, keep: true),
+        Scenario(id: ownID, updated: now.addingTimeInterval(-46 * 86_400), keep: true)
+    ]
+    let day: String = dayKey(now)
+    let model = "claude-sonnet-4-6"
+    func apiSpend(_ cache: SyncRemoteCache) -> Double {
+        let index = historyUsageIndex(local: UsageIndex(), remote: cache)
+        let subscriptions = historySubscriptions(views: [], index: index, now: now, language: "en")
+        guard let claude = subscriptions.first(where: { (row: HistorySubscription) -> Bool in row.product == "claude" })
+        else { return 0 }
+        return subscriptionMoneySummary(claude, price: (20, false), now: now).usdApi
+    }
+    func run(useOwner: Bool) -> Bool {
+        let fm = FileManager.default
+        let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-startup-" + UUID().uuidString)
+        do { try fm.createDirectory(at: directory, withIntermediateDirectories: false) }
+        catch { return false }
+        defer { try? fm.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("remote.json")
+        let auth = useOwner ? k346ReadyAuthFixture() : nil
+        if useOwner && auth == nil { return false }
+        return scenarios.allSatisfy { (scenario: Scenario) -> Bool in
+            let suspect = SyncCachedMachine(id: scenario.id, name: "cached-candidate", os: "Test", updated: scenario.updated)
+            let fresh = SyncCachedMachine(id: "k346-startup-fresh", name: "cached-fresh", os: "Test", updated: now)
+            var written = SyncRemoteCache()
+            written.authEpoch = auth?.binding.epoch; written.authUserID = auth?.binding.userID
+            written.machines = [suspect, fresh]
+            written.days = ["claude": [day: [model: DayModelUsage(input: 2_000_000, turns: 2)]]]
+            do { try JSONEncoder().encode(written).write(to: path, options: .atomic) }
+            catch { return false }
+            let defaults = MemorySelfTestDefaults()
+            defaults.set("fixture", forKey: "syncLogin")
+            let keychain = SelfTestKeychainStore("fixture-token")
+            let sync = GitHubSync(transport: OFFLINE_SYNC_HTTP, keychain: ScriptedSyncKeychain(store: keychain),
+                defaults: defaults, remotePath: path.path, machineId: ownID,
+                authOwner: auth?.makeOwner(), clock: { () -> Date in now })
+            sync.loadSynchronously()
+            let cache = sync.remoteSnapshot(), ui = sync.ui
+            guard ui.phase == .on else { return false }
+            let peers = ui.machines.filter { (row: SyncMachine) -> Bool in !row.isSelf }
+            let names = Set(peers.map { (row: SyncMachine) -> String in row.name })
+            if scenario.keep {
+                let restoredIDs = Set(cache.machines.map { (machine: SyncCachedMachine) -> String in machine.id })
+                let idsMatch: Bool = restoredIDs == [suspect.id, fresh.id]
+                let freshVisible: Bool = names.contains(fresh.name)
+                let candidateVisible: Bool = scenario.id == ownID || names.contains(suspect.name)
+                let machinesRestored: Bool = idsMatch && freshVisible && candidateVisible
+                let daysRestored: Bool = cache.days["claude"]?[day]?[model]?.input == 2_000_000
+                return machinesRestored && daysRestored && apiSpend(cache) == 4
+            }
+            let cacheDiscarded: Bool = cache.machines.isEmpty && cache.days.isEmpty
+            return cacheDiscarded && names.isEmpty && apiSpend(cache) == 0
+        }
+    }
+    let ownerless: Bool = run(useOwner: false)
+    let withOwner: Bool = run(useOwner: true)
+    check(ownerless, "K346-53 startup without authOwner drops the whole aged cache and retains exact, undated and own machines")
+    check(withOwner, "K346-54 startup with authOwner drops the whole aged cache and retains exact, undated and own machines")
 }
 
 private func c5C524(_ check: C5Check) {
@@ -2753,6 +2871,7 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String
     k345Pricing(check); k345AdvancedModels(check)
     k346ClaudeSessions(check)
     k346MachineAgeChecks(check); k346OwnWriterRetention(check)
+    k346StartupCacheChecks(check)
     k346SettingsHeightCheck(check)
     c5C524(check)
     return k344Render

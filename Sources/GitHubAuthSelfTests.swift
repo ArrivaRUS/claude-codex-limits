@@ -232,6 +232,14 @@ private final class GHAuthFixture {
     }
 }
 
+func k346ReadyAuthFixture() -> (binding: GitHubAuthSnapshot, makeOwner: () -> GitHubAuthOwner)? {
+    let fixture = GHAuthFixture()
+    let initial = fixture.owner()
+    guard case .ready = fixture.login(initial) else { return nil }
+    let makeOwner = { () -> GitHubAuthOwner in fixture.owner() }
+    return (initial.snapshot(), makeOwner)
+}
+
 func runGitHubAuthSelfTests() {
     var checks = 0, failed = 0
     func check(_ condition: @autoclosure () -> Bool, _ label: String) {

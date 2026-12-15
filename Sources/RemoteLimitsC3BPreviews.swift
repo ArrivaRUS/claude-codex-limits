@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import ImageIO
+import ObjectiveC
 
 // C3-10 assertions were written before the renderer (2026-10-28).
 // AppKit-only: invoke AFTER NSApplication registration in --subscriptions-selftest.
@@ -1029,6 +1030,13 @@ private func k346SettingsHeight(views: [AccountView], now: Date) -> CGFloat {
     }
 }
 
+func k346PublishedMachineSettingsHeight(_ ui: SyncUIState, now: Date) -> CGFloat {
+    let saved = SYNC_PREVIEW
+    SYNC_PREVIEW = ui
+    defer { SYNC_PREVIEW = saved }
+    return k346SettingsHeight(views: [], now: now)
+}
+
 func k346SettingsHeightCheck(_ check: (Bool, String) -> Void) {
     let defaults = UserDefaults.standard
     let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain), savedSync = SYNC_PREVIEW
@@ -1079,9 +1087,39 @@ private func k346OpenSettingsChecks(_ check: (Bool, String) -> Void) {
     let view = controller.view, window = controller.panel
     window.isReleasedWhenClosed = false
     defer { window.close() }
-    guard let visible = NSScreen.main?.visibleFrame else {
+    guard let physicalScreen = NSScreen.main, let screenClass = object_getClass(physicalScreen) else {
         check(false, "K346-49 no screen for the open Settings panel")
         return
+    }
+    // The live controller still measures and resizes. Give it the same work area
+    // on every Mac, and keep WindowServer constraints on other windows intact.
+    let origin: CGPoint = physicalScreen.visibleFrame.origin
+    let visible = CGRect(origin: origin, size: CGSize(width: 1200, height: 897))
+    let visibleSelector = NSSelectorFromString("visibleFrame")
+    let constrainSelector = NSSelectorFromString("constrainFrameRect:toScreen:")
+    guard let visibleMethod = class_getInstanceMethod(screenClass, visibleSelector),
+          let constrainMethod = class_getInstanceMethod(LimitsPanelWindow.self, constrainSelector)
+    else {
+        check(false, "K346-49 could not install the fixed Settings screen fixture")
+        return
+    }
+    typealias ConstrainFrame = @convention(c) (NSWindow, Selector, CGRect, NSScreen?) -> CGRect
+    let originalConstrain = unsafeBitCast(method_getImplementation(constrainMethod), to: ConstrainFrame.self)
+    let limitFrame: @convention(block) (NSScreen) -> CGRect = { (_: NSScreen) -> CGRect in visible }
+    let constrain: @convention(block) (NSWindow, CGRect, NSScreen?) -> CGRect = {
+        (candidate: NSWindow, frame: CGRect, screen: NSScreen?) -> CGRect in
+        if candidate === window { return frame }
+        return originalConstrain(candidate, constrainSelector, frame, screen)
+    }
+    let visibleIMP = imp_implementationWithBlock(limitFrame)
+    let constrainIMP = imp_implementationWithBlock(constrain)
+    let savedVisible = method_setImplementation(visibleMethod, visibleIMP)
+    let savedConstrain = method_setImplementation(constrainMethod, constrainIMP)
+    defer {
+        method_setImplementation(constrainMethod, savedConstrain)
+        method_setImplementation(visibleMethod, savedVisible)
+        _ = imp_removeBlock(constrainIMP)
+        _ = imp_removeBlock(visibleIMP)
     }
     let empty = LimitData(present: false)
     view.claude = empty; view.codex = empty
@@ -1093,8 +1131,8 @@ private func k346OpenSettingsChecks(_ check: (Bool, String) -> Void) {
     start.origin = CGPoint(x: visible.minX + 20, y: visible.minY + 20)
     window.setFrame(start, display: false)
     window.orderFrontRegardless()
-    guard window.isVisible, let screenFrame = window.screen?.visibleFrame else {
-        check(false, "K346-49 the Settings fixture is not visible on a screen")
+    guard window.isVisible, let screenFrame = window.screen?.visibleFrame, screenFrame == visible else {
+        check(false, "K346-49 the Settings panel does not see the fixed screen fixture")
         return
     }
     let screenCap: CGFloat = screenFrame.height - 24
@@ -1173,12 +1211,43 @@ private func k346OpenSettingsChecks(_ check: (Bool, String) -> Void) {
     check(measuredViewData && drewMeasured && firstRowsMatch && drewNew && secondRowsMatch,
           "K346-51 Settings draws the measured account frame once, then captures the changed accounts")
 
-    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
-    refreshMachines(1 + additional)
-    let expectedExcess: CGFloat = tallHeight - screenCap
-    view.mainScroll = tallHeight
+    let stalled = c3PreviewView(state: .syncStalled)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [stalled]
+    var tallSync = k346SettingsSync(machineCount: 28, now: now)
+    tallSync.lastSync = now.addingTimeInterval(-7200)
+    SYNC_PREVIEW = tallSync
+    let scrollHeight: CGFloat = k346SettingsHeight(views: [stalled], now: now)
+    func githubHit() -> Hit? {
+        view.hits.first { (hit: Hit) -> Bool in hit.id == "sync:logout" }
+    }
+    func openAndScroll() -> Bool {
+        view.setMode(.main)
+        guard drawFixture() else { return false }
+        let buttons = view.subviews.compactMap { (subview: NSView) -> NSButton? in subview as? NSButton }
+        guard let action = buttons.first(where: { (button: NSButton) -> Bool in
+            button.identifier?.rawValue == "syncsettings:claude"
+        }), action.isEnabled, !action.isHidden else { return false }
+        action.performClick(nil)
+        guard view.mode == .settings, drawFixture(), let beforeHit = githubHit() else { return false }
+        let firstScroll: CGFloat = view.mainScroll
+        let revealed: Bool = firstScroll > 0 && view.bounds.contains(beforeHit.rect)
+        guard let cgEvent = CGEvent(scrollWheelEvent2Source: nil, units: .pixel,
+            wheelCount: 1, wheel1: 32, wheel2: 0, wheel3: 0),
+              let wheel = NSEvent(cgEvent: cgEvent) else { return false }
+        view.scrollWheel(with: wheel)
+        let scrolled: CGFloat = view.mainScroll
+        guard drawFixture(), let afterHit = githubHit() else { return false }
+        let moved: Bool = abs(scrolled - firstScroll) > 0.5
+        let offsetDifference: CGFloat = afterHit.rect.minY - beforeHit.rect.minY
+        let hitFollowedWheel: Bool = abs(offsetDifference - (scrolled - firstScroll)) <= 0.5
+        return revealed && moved && hitFollowedWheel
+    }
+    let userPathWorks: Bool = openAndScroll()
+    let expectedExcess: CGFloat = scrollHeight - screenCap
+    view.mainScroll = scrollHeight
     let overflowDrawn: Bool = drawFixture()
     let overflowScrollMatches: Bool = view.mainScroll == expectedExcess && hasScroller()
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
     refreshMachines(1)
     // Simulate a drawing pass during a resize lag: the content still fits the screen.
     var undersized: CGRect = window.frame
@@ -1190,8 +1259,8 @@ private func k346OpenSettingsChecks(_ check: (Bool, String) -> Void) {
     let fittingDrawn: Bool = drawFixture()
     let fittingScrollMatches: Bool = view.mainScroll == 0 && !hasScroller()
     let fittingState: Bool = fitsScreen && isUndersized && fittingDrawn && fittingScrollMatches
-    check(overflowDrawn && overflowScrollMatches && fittingState,
-          "K346-52 Settings scrolls by the exact screen overflow and clears scrolling when the content fits")
+    check(userPathWorks && overflowDrawn && overflowScrollMatches && fittingState,
+          "K346-52 the GitHub action reveals its Settings block, wheel input moves it and scroll respects the screen")
 }
 
 private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check: (Bool, String) -> Void) {

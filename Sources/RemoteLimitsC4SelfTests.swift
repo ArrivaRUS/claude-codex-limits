@@ -267,6 +267,42 @@ private final class C4Harness {
 
 }
 
+func k346PublisherHeartbeatKeepsMachine() -> Bool {
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-heartbeat-" + UUID().uuidString)
+    defer { try? fm.removeItem(at: directory) }
+    let harness = C4Harness(directory.path)
+    let start: Date = harness.now
+    let first = harness.sync.syncSynchronously()
+    // Keep discovery out of this test so the second cycle exercises the periodic PATCH.
+    harness.now = start.addingTimeInterval(2 * 86_400)
+    harness.defaults.set(harness.now, forKey: "syncDiscoveredAt")
+    let second = harness.sync.syncSynchronously()
+    let requests = harness.http.calls.filter { (call: SelfTestHTTP.Call) -> Bool in call.method == "PATCH" }
+    guard first.readable, second.readable, requests.count == 2 else { return false }
+    let filename = "machine-\(C4_MACHINE).json"
+    func content(_ call: SelfTestHTTP.Call) -> String? {
+        let body = c4Object(call.body)
+        let files = body["files"] as? [String: [String: Any]]
+        return files?[filename]?["content"] as? String
+    }
+    guard let initial = content(requests[0]), let heartbeat = content(requests[1]) else { return false }
+    let initialFile = c4Object(Data(initial.utf8))
+    let heartbeatFile = c4Object(Data(heartbeat.utf8))
+    let heartbeatAt = c4ISO(harness.now)
+    let timestampMatches: Bool = heartbeatFile["updated"] as? String == heartbeatAt
+    let lastSeenMatches: Bool = heartbeatFile["lastSeenAt"] as? String == heartbeatAt
+    let usageUnchanged: Bool = c4Canon(initialFile["days"]) == c4Canon(heartbeatFile["days"])
+    let readingUnchanged: Bool = c4Canon(initialFile["accounts"]) == c4Canon(heartbeatFile["accounts"])
+    let readAt = start.addingTimeInterval(15 * 86_400)
+    let before = mergeV11([filename: initial], excluding: "k346-reader", now: readAt)
+    let after = mergeV11([filename: heartbeat], excluding: "k346-reader", now: readAt)
+    let keptMachine: Bool = after.machines.first?.id == C4_MACHINE
+    let keptDays: Bool = after.days["codex"]?["2026-10-12"]?["gpt-6-astra"]?.input == harness.usageInput
+    let heartbeatRead: Bool = before.machines.isEmpty && keptMachine && keptDays
+    return timestampMatches && lastSeenMatches && usageUnchanged && readingUnchanged && heartbeatRead
+}
+
 private func c4C401(_ root: String, _ expect: C4Expect) {
     let h = C4Harness(root + "/c401")
     let ids = readLocalAccountIds(products: ["codex"], paths: ["codex": h.root + "/auth.json"])
