@@ -9,7 +9,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `81e1ba7950228cbae2969cc23fbd38bcc558b70a51d453f229b798a53eee5ad1`
 
 <!--EN-->
 **Claude and Codex now show the Session row, ring, forecast and session notifications only when the server reports a 5-hour window.** Without that window, the menu bar shows only the weekly percentage; everything returns automatically when the window reappears. In Simple view, cards without that window are 15 pt shorter, and each pair of cards uses the taller card’s height. The open panel and Settings resize as their content changes; Settings scrolls only when the content is taller than the screen. Machines that have sent no data through GitHub sync for more than 14 days disappear from Other computers, cards, the menu bar, history and money on Macs running 3.4.6, and return when new data arrives. A running app sends a heartbeat every 10 minutes so active machines stay visible; each machine still keeps 45 days of its own data.
@@ -20,4 +20,4 @@ DMG SHA-256: `<SHA>`
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `81e1ba7950228cbae2969cc23fbd38bcc558b70a51d453f229b798a53eee5ad1`
