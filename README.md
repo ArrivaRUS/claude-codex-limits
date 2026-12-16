@@ -11,6 +11,7 @@ usage limits you have left — at a glance, right in the top tray.
 
 Each row shows `session% / weekly%` by default (the rolling 5‑hour window and the 7‑day
 window), with the product's icon to its left — and you decide which two numbers those are.
+If the account has no 5-hour window, only its weekly percentage is shown.
 Click the tray icon for a detailed popover.
 
 <p align="center">
@@ -69,6 +70,8 @@ Separately from the dots, a card says when its source machine has not reported f
 - **Accounts.** Settings → **Accounts** lists every account; you can hide a card on this Mac or edit its label with the pencil. The editor starts with the current label selected. Labels allow up to **32 Unicode scalars**, without `@`, `/` or `\` (including their fullwidth forms); line breaks and control characters are removed. Enter saves, Esc cancels; an empty label or **Reset** restores the default. Labels sync between machines, with the latest edit winning.
 - **Auto.** Fresh successful readings of the same account from another machine can restore the 15-minute interval when comparable usage grows by at least 1 percentage point per 15 minutes. This does not bypass coordination or a server retry deadline.
 
+On Macs running 3.4.6, a machine that has sent no data through GitHub sync for more than 14 days disappears from Other computers in Settings, cards, the menu bar, history and money; it returns after its next upload is received. A running app sends a heartbeat every 10 minutes, keeping an active machine visible; each machine still keeps 45 days of its own usage.
+
 ### History & money (Advanced)
 
 <p align="center"><img src="docs/advanced-en.png?v=340" width="320" alt="Advanced view with cards from two machines and History & money by subscription"></p>
@@ -80,7 +83,7 @@ The subscription price is the one you set in Settings; otherwise it follows the 
 
 ### What goes to the gist — and what never does
 
-- **Usage:** daily token totals per product, day and model for the last 45 days, as before.
+- **Usage:** each machine’s own daily token totals per product, day and model for the last 45 days, as before.
 - **Limits from publishers (Mac: its Codex account; Linux publisher: Claude and Codex):** an account label derived with HMAC from the account ID and the gist, plan, limit percentages and reset times, per-model weekly limits, Codex reset credits, the times of the last successful reading and of the last attempt, a status from a fixed list, the polling schedule, a provider retry deadline and a heartbeat.
 - **Your account labels** (captions), and machine metadata: a random machine ID, the short tag, OS and app version, time zone.
 - **Never:** prompts, tokens or their fingerprints, e-mail, names, raw account or organization IDs, file paths, project names, full hostnames, error texts.
@@ -182,15 +185,15 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.5 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.6 and **Linux 0.5.2**.
 
-- **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages.
+- **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages, or weekly only when the account has no 5-hour window.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
 - **Honest about stale data** — an old reading or a network error does not prove that sign-in expired. A timestamped reading remains valid by age through 4 hours inclusive; a failed fetch alone does not invalidate it. Pace uses the reading time and checks each window separately. Expired readings keep cached percentages and suggest refreshing data. If no reading time is available, the card says “No fresh data · pace paused”. Claude sign-in instructions appear only for Claude when its sign-in state is logged out or expired; a stale Codex card does not show `claude login`.
 - **Per‑model weekly limits** — a model with its own 7‑day allowance (e.g. Fable) gets its own percentage pill and a row with its reset time. This is usually the limit you actually run into first: it can sit at 100% while your overall weekly still has room. The model is named by the backend, so new ones appear on their own.
 - **Advanced view** — a second panel layout for people who want to *manage* their limits, not just glance at them. Every window gets a pace line: where a linear plan says you should be by now, how many points you're ahead of it, your average burn rate, and a plain verdict — “Lasts until reset (forecast 53%)” or “Runs out at 09:37, 2 h 13 min before reset”. Below: 7 days of consumption as bars stacked by model, a 35‑day calendar heatmap, and money — what a day costs you out of the subscription versus what the same tokens would cost at API prices. Separately for Claude Code and Codex. Settings → *Panel view*.
 - **Several computers, one window** — sign in with GitHub in Settings and every computer running the app adds its local usage to one secret gist; each copy shows the combined bars, calendar and money per subscription. Usage is shared as daily token totals per model — no prompts, paths or project names. Since macOS 3.4.0 / Linux 0.5.0, machines also share [limits from other computers](#limits-from-other-computers). There is a Linux port for Astra Linux — see [Linux](#linux-astra-linux) ([protocol](docs/sync-protocol.md)).
-- **You choose what the menu bar shows** — pick which number sits on each side of the slash (5‑hour, weekly, or the per‑model limit) and in which order, or clear the right‑hand one for a single figure. Settings → *In the menu bar*. The strip updates the moment you tap.
+- **You choose what the menu bar shows** — pick which number sits on each side of the slash (5‑hour, weekly, or the per‑model limit) and in which order, or clear the right‑hand one for a single figure. Settings → *In the menu bar*. Without a 5-hour window, the account shows only its weekly percentage. The strip updates the moment you tap.
 - **Codex reset credits** — if you've banked rate‑limit resets, a small ⟳ badge on the Codex card shows how many you have.
 - **Color warnings** — numbers and gauges turn amber at ≥50% and red at ≥80% of a limit.
 - **Detailed popover** — click the tray icon for ring gauges, exact percentages, and reset times.
@@ -245,9 +248,9 @@ The bars, calendar and money come from the CLIs' own local transcripts — `~/.c
 and `~/.codex/sessions/**/rollout-*.jsonl` — which record every turn's token counts and model. So the
 percentages and the pace are account‑wide (whatever machine you used), while the bars, calendar and money
 cover what ran on this Mac — plus every other computer signed in to the same GitHub, if you turn on sync. With sync, a card can also show the limits of an account signed in only on another computer; its pace is calculated from that machine's reading time. The app indexes the transcripts incrementally (only bytes appended since the last pass) and prices tokens with a built‑in
-per‑model table of public API rates. On macOS 3.4.5, Astra 6.2, Astra 6.3 and Sol 6.2 are included;
+per‑model table of public API rates. Since macOS 3.4.5, Astra 6.2, Astra 6.3 and Sol 6.2 are included;
 unlisted Astra and Sol versions use the newest known rate in their family. Versions in the same family
-share one bar segment and colour. Codex bar values and API totals will rise after updating because
+share one bar segment and colour. When updating from macOS 3.4.4 or earlier, Codex bar values and API totals rise because
 Sol 6.2 was previously unpriced; other unknown models remain unpriced. The
 subscription price is inferred from your plan where possible (Claude's rate‑limit tier) and is editable
 in Settings — Codex plan names don't map to public prices, so that one is marked as an estimate until
@@ -297,7 +300,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.5.dmg` from the [macOS 3.4.5 release](../../releases/tag/v3.4.5).
+1. Download `ClaudeCodexLimits-3.4.6.dmg` from the [macOS 3.4.6 release](../../releases/tag/v3.4.6).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -339,7 +342,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.5.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.6.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -353,7 +356,7 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.5 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.6 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
 - **Click a card** → open that product's limits page in the browser; on the Mac, a Claude Code or Codex card from another machine that needs sign-in opens instructions for that machine in the panel.
@@ -373,7 +376,7 @@ Opening the panel in Auto keeps its schedule. Errors and cached responses extend
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.5.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.6.dmg
 ```
 
 ## Project layout
