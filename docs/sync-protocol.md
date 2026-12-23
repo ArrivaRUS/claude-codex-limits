@@ -462,7 +462,7 @@ Final v1.1 contract as shipped in **macOS 3.4.0** and **Linux 0.5.0**, reconcile
 | `attemptKind` | string | `auto` · `activity` · `manual` · `initial` | with `attemptAt` |
 | `windows.session`, `windows.weekly` | `{pct, resetAt}` | `pct` finite number 0…100, not boolean | no, each |
 | `models` | array of `{name, pct, resetAt}` | ≤ 8; `name` ≤ 48 chars | no |
-| `resetCredits` | integer | 0…1000 (Codex) | no |
+| `resetCredits` | integer | 0…1000 banked limit resets (Claude and Codex) | no |
 | `schedule` | `{mode, interval, nextAt, backoff}` | `mode` `auto`·`fixed`; `interval` 900·1800·3600·14400 s; optional `backoff` boolean; optional `nextAt` = own last attempt + `interval`, absent before an attempt — the writer's cadence only, **never** its provider deadline (that goes only to `retryUntil`) | no |
 | `retryUntil` | time or `null` | the provider's deadline (429 / Retry-After) | no |
 | `days` (record) | day → model → counters | v1 counters | yes, may be `{}` |
@@ -474,19 +474,30 @@ emit ISO-8601 UTC (`Z`); readers also accept an offset and fractional seconds. S
 
 **What current writers emit** (readers must not depend on it — every field stays optional):
 
-| | Linux publisher 0.5.0 | macOS 3.4.0 |
+| | Linux publisher 0.5.3 | macOS 3.4.7 |
 |---|---|---|
 | Live records | one per polled product (`claude`, `codex`) | exactly one `codex` record; no `claude` record |
 | No login / product not polled | `label: null`, `labelReason: no_login`, `status: signed_out` | same, for Codex (also when Codex polling is off) |
 | `plan` / `tier` | `plan` only | `plan` only |
 | `models` | at most one (the per-model weekly limit) | none |
-| `resetCredits` | when the provider returns it | Codex, when known |
+| `resetCredits` | Codex and, since 0.5.3, Claude, when known | Codex only, when known |
 | Earlier accounts of this machine | `signed_out` records with `days` | Codex only, same form |
 | Usage without an account | `unattributedDays` | `unattributedDays` (all Claude usage of the Mac) |
 | `captions` | `{}` (no editor) | own edits only, see *Captions* |
 
 Linux keeps at most one `label: null` record per product; its usage goes to `unattributedDays`. The Linux writer turns
 `stale` into `error`; the macOS writer never produces `stale`.
+
+For Claude, omit `resetCredits` unless the usage response contains a `cedar_ember` object with
+`eligible` set to boolean `true` and a `grants` array. An empty array means zero. Sum positive integer
+`resets_left` values (excluding booleans) from grant objects where `paused` is not boolean `true`.
+Skip grants that start after the response is parsed or end before that time. Ignore missing or
+unparseable `starts_at` and `ends_at` bounds. Count banked resets regardless of immediate usability,
+cooldown or current limit status. Cap the sum at 1000.
+
+Since macOS 3.4.7 the Claude card shows a positive count in the header and keeps the model percentage
+in the ring. Advanced view shows the count whenever known, including zero. macOS 3.4.5–3.4.6 readers
+show the badge in place of the model percentage.
 
 ### Account label
 

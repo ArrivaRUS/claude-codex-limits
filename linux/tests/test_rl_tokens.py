@@ -72,7 +72,7 @@ CAP = 16 * MiB
 NOW = rl.NOW
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
-CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_USAGE = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
 CLAUDE_TOKEN = "https://api.anthropic.com/v1/oauth/token"
 CODEX_USAGE = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_TOKEN = "https://auth.openai.com/oauth/token"

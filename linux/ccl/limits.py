@@ -26,7 +26,7 @@ from . import quota_refresh
 from . import accounts
 
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-CLAUDE_UA = "claude-cli/2.1.81 (external, cli)"
+CLAUDE_UA = "claude-cli/2.1.357 (external, cli)"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"   # openai/codex login::CLIENT_ID
 CODEX_UA = "codex_cli_rs/0.20.0 (Linux; x86_64)"
 PROVIDER_MAX_BODY = 16 * 1024 * 1024
@@ -97,7 +97,7 @@ class LimitData(object):
         self.weekly_reset = None
         self.scoped = None           # Scoped
         self.plan = None
-        self.reset_credits = None    # Codex banked resets
+        self.reset_credits = None    # Banked resets, when reported
         self.as_of = None
         self.error = None
         self.stale = False
@@ -394,7 +394,7 @@ def _fetch_claude():
             if refused and not usable:
                 return _credential_failure(d, EXPIRED, "sign-in expired")
 
-    r = common.http("https://api.anthropic.com/api/oauth/usage", "GET",
+    r = common.http("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", "GET",
                     {"Authorization": "Bearer " + at, "User-Agent": CLAUDE_UA, "Accept": "application/json",
                      "anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01"},
                     follow_redirects=False, max_body=PROVIDER_MAX_BODY)
@@ -402,7 +402,10 @@ def _fetch_claude():
     if not isinstance(j, dict):
         return _http_failure(d, r)
     _apply_claude_usage(d, j)
-    if not quota_refresh.has_readings(d):
+    # Shared has_readings also accepts credits alone. Claude still needs a usage window.
+    windows = (d.session, d.weekly, d.scoped.percent if d.scoped else None)
+    if not any(quota_refresh.finite(value) for value in windows):
+        d.reset_credits = None
         return _http_failure(d, r)
     d.as_of = time.time()
     d.api_fresh = True
@@ -522,6 +525,34 @@ def _save_claude_tokens_guarded(path, old_rt, tok, t, first):
         return "pending"
 
 
+def _claude_reset_credits(usage, now):
+    """Count banked resets, even when they cannot be used immediately."""
+    block = usage.get("cedar_ember")
+    if not isinstance(block, dict) or block.get("eligible") is not True:
+        return None
+    grants = block.get("grants")
+    if not isinstance(grants, list):
+        return None
+
+    total = 0
+    for grant in grants:
+        if not isinstance(grant, dict) or grant.get("paused") is True:
+            continue
+        left = grant.get("resets_left")
+        if type(left) is not int or left <= 0:
+            continue
+        start = common.parse_iso(grant.get("starts_at"))
+        if start is not None and start > now:
+            continue
+        end = common.parse_iso(grant.get("ends_at"))
+        if end is not None and end < now:
+            continue
+        total += left
+        if total >= 1000:
+            return 1000
+    return total
+
+
 def _apply_claude_usage(d, j):
     fh = j.get("five_hour")
     if isinstance(fh, dict):
@@ -557,6 +588,7 @@ def _apply_claude_usage(d, j):
                 d.scoped = Scoped(name, p, common.parse_iso(chosen.get("resets_at")), chosen.get("severity"))
                 if common.state().get("scopedName") != name:
                     common.state().set("scopedName", name)
+    d.reset_credits = _claude_reset_credits(j, time.time())
 
 
 # ---- Codex ---------------------------------------------------------------------------------

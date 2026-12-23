@@ -27,7 +27,7 @@ struct LimitData {
     var weeklyReset: Date?
     var scoped: ScopedLimit?   // Claude: the binding per-model weekly limit, when the API reports one
     var plan: String?
-    var resetCredits: Int?     // Codex "reset banking" — banked rate-limit resets available
+    var resetCredits: Int?     // Banked limit resets for Claude or Codex, nil when unknown
     var asOf: Date?
     var error: String?
     var stale = false

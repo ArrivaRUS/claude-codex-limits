@@ -82,7 +82,7 @@ let DATA_DIR   = HOME + "/.claude-limits-monitor"
 let CACHE_PATH = DATA_DIR + "/cache.json"
 let LOCK_PATH  = DATA_DIR + "/app.lock"
 let CLIENT_ID  = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
-let UA         = "claude-cli/2.1.81 (external, cli)"
+let UA         = "claude-cli/2.1.357 (external, cli)"
 let KC_SERVICE = "Claude Code-credentials"
 let BUNDLE_ID  = "com.arrivarus.claudecodexlimits"
 let AGENT_PLIST = HOME + "/Library/LaunchAgents/\(BUNDLE_ID).plist"
@@ -423,6 +423,31 @@ struct ClaudeQuotaIO {
     }, emit: { _ = appendPollLog([$0]) })
 }
 
+/// Banked resets count even when they cannot be used immediately.
+func claudeResetCredits(_ usage: [String: Any], now: Date) -> Int? {
+    func isTrue(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber else { return false }
+        let isBoolean: Bool = CFGetTypeID(number) == CFBooleanGetTypeID()
+        return isBoolean && number.boolValue
+    }
+    guard let block = usage["cedar_ember"] as? [String: Any],
+          isTrue(block["eligible"]), let grants = block["grants"] as? [Any] else { return nil }
+
+    var total: Int = 0
+    for case let grant as [String: Any] in grants {
+        guard !isTrue(grant["paused"]), let left = grant["resets_left"] as? NSNumber else { continue }
+        let isBoolean: Bool = CFGetTypeID(left) == CFBooleanGetTypeID()
+        let isFloat: Bool = ["f", "d"].contains(String(cString: left.objCType))
+        guard !isBoolean, !isFloat, left.doubleValue > 0 else { continue }
+        if let raw = grant["starts_at"] as? String, let start = parseISOmillisZ(raw), start > now { continue }
+        if let raw = grant["ends_at"] as? String, let end = parseISOmillisZ(raw), end < now { continue }
+        // Cap before conversion and addition, even for unsigned values larger than Int.max.
+        if left.doubleValue >= Double(1000 - total) { return 1000 }
+        total += left.intValue
+    }
+    return total
+}
+
 func fetchClaude(readPermit: QuotaKeychainReadPermit? = nil, io: ClaudeQuotaIO = .live) -> LimitData {
     guard productEnabled("claude") else { return LimitData(present: false) }
     var d = LimitData()
@@ -519,7 +544,7 @@ func fetchClaude(readPermit: QuotaKeychainReadPermit? = nil, io: ClaudeQuotaIO =
     }
 
     if readPermit?.isCancelled == true { return LimitData(error: "permission cancelled", credentialIssue: .cancelled, auth: .keychainError) }
-    let resp = io.http("https://api.anthropic.com/api/oauth/usage", "GET",
+    let resp = io.http("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", "GET",
                     ["Authorization": "Bearer \(at)", "User-Agent": UA,
                               "Accept": "application/json",
                               "anthropic-beta": "oauth-2025-04-20",
@@ -575,9 +600,16 @@ func fetchClaude(readPermit: QuotaKeychainReadPermit? = nil, io: ClaudeQuotaIO =
             UserDefaults.standard.set(name, forKey: "scopedName")
         }
     }
-    guard d.session != nil || d.weekly != nil || d.scoped != nil else { d.error = "invalid usage response"; return d }
+    let parsedAt: Date = io.now()
+    d.resetCredits = claudeResetCredits(j, now: parsedAt)
+    guard d.session != nil || d.weekly != nil || d.scoped != nil else {
+        d.resetCredits = nil
+        d.error = "invalid usage response"
+        return d
+    }
     if !d.hasSessionWindow { d.sessionReset = nil }
-    d.asOf = io.now(); d.apiFresh = true
+    d.asOf = parsedAt
+    d.apiFresh = true
     return d
 }
 
@@ -6009,7 +6041,12 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
         let cardHit = (remote ? header?.cardHit : nil) ?? (canFix ? "claudefix" : "open:\(url)")
         hits.append(Hit(id: cardHit, rect: r, tooltip: view?.caption))
         if let img = loadCGImage(assetPath(icon)) { ctx.draw(img, in: rectTL(x + 14, cardsTop + 13, 18, 18)) }
-        text(fitAttr(name, maxW: w - 64) { attr($0, 12.5, .semibold, gray(1, 0.9)) }, x: x + 39, topY: cardsTop + 15)
+        func drawName(maxW: CGFloat) {
+            let title = fitAttr(name, maxW: maxW) { (value: String) -> NSAttributedString in
+                attr(value, 12.5, .semibold, gray(1, 0.9))
+            }
+            text(title, x: x + 39, topY: cardsTop + 15)
+        }
         if let view = view, let sources = header?.sourceHeader {
             let headerRect = rectTL(x + 39, cardsTop + 15 + CGFloat(REMOTE_SIMPLE_HEADER_EXTRA), w - 64, 14)
             drawRemoteSourceHeader(ctx, header: sources, in: headerRect,
@@ -6023,6 +6060,7 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
         // A sign-in problem replaces the gauges with an honest status + (when recoverable)
         // a "How to fix?" affordance. The whole card is already the tap target.
         func problemBody(_ title: String, _ subtitle: String?, showFix: Bool) {
+            drawName(maxW: w - 64)
             let cxp = x + w / 2
             drawSF(ctx, "exclamationmark.triangle.fill", in: rectTL(cxp - 11, bodyTop + 46, 22, 22), amber)
             text(attr(title, 12.5, .semibold, gray(1, 0.92)), x: cxp, topY: bodyTop + 78, align: 1)
@@ -6081,25 +6119,38 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
         // `symbol` is optional: the model pill is text-only so it stays narrow enough to sit
         // inside the ring's lower opening without touching the arc, and it carries a tinted
         // fill so a red 100% reads as its own object rather than a second bare red number.
-        func pill(_ symbol: String?, _ label: String, _ color: NSColor, tinted: Bool = false) {
-            let lw = ceil(lineWidth(CTLineCreateWithAttributedString(ctAttr(label, ctFont(10, .semibold), cg(color)))))
+        func pill(_ symbol: String?, _ label: String, _ color: NSColor,
+                  tinted: Bool = false, inHeader: Bool = false) -> CGFloat {
+            let labelText = ctAttr(label, ctFont(10, .semibold), cg(color))
+            let lw: CGFloat = ceil(lineWidth(CTLineCreateWithAttributedString(labelText)))
             let icoW: CGFloat = symbol == nil ? 0 : 9, midGap: CGFloat = symbol == nil ? 0 : 2.5
             let padL: CGFloat = symbol == nil ? 8 : 6, padR: CGFloat = symbol == nil ? 8 : 7, pillH: CGFloat = 16
-            let pillW = padL + icoW + midGap + lw + padR
-            let pillTop = cyTop + 22
-            let pillR = rectTL(cx - pillW / 2, pillTop, pillW, pillH)
+            let pillW: CGFloat = padL + icoW + midGap + lw + padR
+            let pillTop: CGFloat = inHeader ? cardsTop + 13 : cyTop + 22
+            let pillX: CGFloat = inHeader ? x + w - 27 - pillW : cx - pillW / 2
+            let pillR = rectTL(pillX, pillTop, pillW, pillH)
             roundFill(pillR, pillH / 2, tinted ? color.withAlphaComponent(0.16) : gray(1, 0.09))
             if tinted { roundStroke(pillR, pillH / 2, color.withAlphaComponent(0.42), 1) }
             if let sym = symbol {
                 drawSF(ctx, sym, in: CGRect(x: pillR.minX + padL, y: pillR.midY - icoW / 2, width: icoW, height: icoW), color, weight: .semibold)
             }
             text(attr(label, 10, .semibold, color), x: pillR.minX + padL + icoW + midGap, topY: pillTop + (pillH - 10) / 2 - 0.5)
+            return pillW
         }
         let scopedCol = metricIsStale(d, metric: "model", now: now) ? gray(1, 0.3) : (d.scoped.map { scopedColor($0.percent) } ?? SCOPED_COLOR)
-        if (!stale || remote), let rc = d.resetCredits, rc >= 1 {
-            pill("arrow.clockwise", "\(rc)", amber)
-        } else if (!stale || remote), let s = d.scoped {
-            pill(nil, numText(s.percent) + "%", scopedCol, tinted: true)
+        let showDetails: Bool = !stale || remote
+        let credits: Int = d.resetCredits ?? 0
+        let showCredits: Bool = showDetails && credits >= 1
+        let isClaude: Bool = product == "claude"
+        var nameWidth: CGFloat = w - 64
+        if showCredits {
+            let badgeWidth: CGFloat = pill("arrow.clockwise", "\(credits)", amber, inHeader: isClaude)
+            if isClaude { nameWidth -= badgeWidth + 6 }
+        }
+        drawName(maxW: nameWidth)
+        let ringFree: Bool = isClaude || !showCredits
+        if showDetails, ringFree, let s = d.scoped {
+            _ = pill(nil, numText(s.percent) + "%", scopedCol, tinted: true)
         }
         let l1 = bodyTop + 124, l2 = l1 + CGFloat(REMOTE_SIMPLE_RESET_ROW_HEIGHT)
         let weekTop = showsSession ? l2 : l1
@@ -6360,7 +6411,10 @@ func advCards(_ claude: LimitData, _ codex: LimitData) -> [AdvCard] {
                 ? PacedLimit(id: l.id, name: l.name, pace: nil, color: l.color, used: nil) : l
             return AdvRow(limit: shown, kind: remoteAdvancedRowKind(view, metric: l.id, now: now), credits: nil)
         }
-        if product == "codex" { rows.append(AdvRow(limit: nil, kind: .credits, credits: d.resetCredits ?? 0)) }
+        let showCredits: Bool = product == "codex" || d.resetCredits != nil
+        if showCredits {
+            rows.append(AdvRow(limit: nil, kind: .credits, credits: d.resetCredits ?? 0))
+        }
         return AdvCard(product: product, data: d,
                        name: product == "claude" ? "Claude Code" : "Codex",
                        icon: product == "claude" ? "claude_128.png" : "codex_128.png",
