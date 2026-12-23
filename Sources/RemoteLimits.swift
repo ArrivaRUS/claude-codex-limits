@@ -1021,8 +1021,18 @@ func remoteMoneyNoteLines(_ rows: [RemoteMoneyRow], language: String, width: Dou
     guard let first = short.first else { return [] }
     let multiple: Bool = short.count > 1
     if multiple {
-        let usd: Double = NSDecimalNumber(decimal: total).doubleValue
-        let result: String = "= " + remoteMoneyDaily(usd, language: language)
+        let number: String = NSDecimalString(&total, Locale(identifier: "en_US_POSIX"))
+        let parts: [String] = number.components(separatedBy: ".")
+        let hasFraction: Bool = parts.count > 1
+        let fraction: String = hasFraction ? parts[1] : ""
+        let cents: String = String((fraction + "00").prefix(2))
+        let hasCents: Bool = cents != "00"
+        let belowTen: Bool = total < 10
+        let showCents: Bool = hasCents || belowTen
+        let russian: Bool = language == "ru"
+        let separator: String = russian ? "," : "."
+        let suffix: String = showCents ? separator + cents : ""
+        let result: String = "= $" + parts[0] + suffix
         full.append(result)
         short.append(result)
     }
