@@ -975,15 +975,26 @@ struct RemoteMoneyRow {
     var product, title, monthly, apiDaily, value: String
     var editable: Bool
     var activeAmount: String?
+    var activeUSD: Decimal?
 }
 func remoteMoneyRow(_ subscription: HistorySubscription, summary m: MoneySummary, language: String) -> RemoteMoneyRow {
     let en = language == "en", available = m.hasSubscriptionPrice
+    let hasSpend: Bool = m.usdApi > 0
+    var activeAmount: String?
+    var activeUSD: Decimal?
+    if hasSpend {
+        let daily = remoteMoneyDailyParts(m.perActiveDay, language: language)
+        activeAmount = daily.text
+        // Sum exactly the displayed digits, before localization and without binary rounding drift.
+        let locale: Locale = Locale(identifier: "en_US_POSIX")
+        activeUSD = Decimal(string: daily.number, locale: locale)
+    }
     return RemoteMoneyRow(product: subscription.product, title: subscription.title,
         monthly: available ? (m.subEstimated ? "≈" : "") + "$" + String(Int(m.subMonthly)) + (en ? "/mo" : "/мес") : "",
         apiDaily: m.usdApi > 0 ? "≈ " + remoteMoneyDaily(m.perCalendarDay, language: language) + (en ? "/day" : "/день") : (en ? "none yet" : "пока нет"),
         value: available ? (m.usdApi > 0 ? remoteMoneyValue(m.ratio, language: language) : "—") : "",
         editable: available && m.subEstimated,
-        activeAmount: m.usdApi > 0 ? remoteMoneyDaily(m.perActiveDay, language: language) : nil)
+        activeAmount: activeAmount, activeUSD: activeUSD)
 }
 func remoteHistoryHeading(language: String) -> String { language == "en" ? "History & money" : "История и деньги" }
 func remoteMoneyValueHeading(language: String) -> String { language == "en" ? "VALUE" : "ВЫГОДА" }
@@ -993,20 +1004,43 @@ func remoteModelLegend(product: String, language: String) -> [String] {
 func remoteMoneyNotesHeight(_ lines: [String]) -> Double { Double(lines.count) * 12 }
 func remoteMoneyNoteLines(_ rows: [RemoteMoneyRow], language: String, width: Double,
                           measure: (String) -> Double) -> [String] {
-    let active = rows.filter { $0.activeAmount != nil }
-    guard !active.isEmpty else { return [] }
-    let prefix = language == "en" ? "on an active day at API price: " : "в активный день по API: "
-    let full = active.map { $0.title + " ≈ " + ($0.activeAmount ?? "") }
-    let complete = prefix + full.joined(separator: " · ")
-    if measure(complete) <= width { return [complete] }
-    let short = active.map { ($0.product == "claude" ? "Claude" : "Codex") + " ≈ " + ($0.activeAmount ?? "") }
-    let compact = prefix + short.joined(separator: " · ")
-    if measure(compact) <= width { return [compact] }
-    var lines: [String] = [], line = prefix.trimmingCharacters(in: .whitespaces)
-    for (i, item) in short.enumerated() {
-        let candidate = line + (i == 0 ? " " : " · ") + item
-        if measure(candidate) <= width { line = candidate }
-        else { lines.append(line + (i > 0 ? " ·" : "")); line = item }
+    let en: Bool = language == "en"
+    let prefix: String = en ? "on an active day at API price: " : "в активный день по API: "
+    var full: [String] = []
+    var short: [String] = []
+    var total: Decimal = 0
+    for row in rows {
+        guard let amount = row.activeAmount, let usd = row.activeUSD else { continue }
+        let sign: String = full.isEmpty ? "" : "+ "
+        let claude: Bool = row.product == "claude"
+        let name: String = claude ? "Claude" : "Codex"
+        full.append("\(sign)\(row.title) ≈ \(amount)")
+        short.append("\(sign)\(name) ≈ \(amount)")
+        total += usd
+    }
+    guard let first = short.first else { return [] }
+    let multiple: Bool = short.count > 1
+    if multiple {
+        let usd: Double = NSDecimalNumber(decimal: total).doubleValue
+        let result: String = "= " + remoteMoneyDaily(usd, language: language)
+        full.append(result)
+        short.append(result)
+    }
+    let complete: String = prefix + full.joined(separator: " ")
+    let fullFits: Bool = measure(complete) <= width
+    if fullFits { return [complete] }
+    let compact: String = prefix + short.joined(separator: " ")
+    let shortFits: Bool = measure(compact) <= width
+    if shortFits { return [compact] }
+    if !multiple { return [prefix.trimmingCharacters(in: .whitespaces), first] }
+
+    var lines: [String] = []
+    var line: String = prefix + first
+    for item in short.dropFirst() {
+        let candidate: String = line + " " + item
+        let fits: Bool = measure(candidate) <= width
+        if fits { line = candidate }
+        else { lines.append(line); line = item }
     }
     lines.append(line)
     return lines

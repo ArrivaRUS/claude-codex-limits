@@ -1370,9 +1370,16 @@ func fmtUSD(_ v: Double) -> String {
     return "$" + fmtNum(v, decimals: 2)
 }
 
+func remoteMoneyDailyParts(_ usd: Double, language: String) -> (text: String, number: String) {
+    let whole: Bool = usd >= 10
+    let format: String = whole ? "%.0f" : "%.2f"
+    let number: String = String(format: format, usd)
+    let russian: Bool = language == "ru"
+    let localized: String = russian ? number.replacingOccurrences(of: ".", with: ",") : number
+    return ("$" + localized, number)
+}
 func remoteMoneyDaily(_ usd: Double, language: String) -> String {
-    let number = String(format: usd >= 10 ? "%.0f" : "%.2f", usd)
-    return "$" + (language == "ru" ? number.replacingOccurrences(of: ".", with: ",") : number)
+    remoteMoneyDailyParts(usd, language: language).text
 }
 func remoteMoneyValue(_ ratio: Double, language: String) -> String {
     guard ratio.isFinite else { return "—" }
