@@ -439,8 +439,8 @@ func claudeResetCredits(_ usage: [String: Any], now: Date) -> Int? {
         let isBoolean: Bool = CFGetTypeID(left) == CFBooleanGetTypeID()
         let isFloat: Bool = ["f", "d"].contains(String(cString: left.objCType))
         guard !isBoolean, !isFloat, left.doubleValue > 0 else { continue }
-        if let raw = grant["starts_at"] as? String, let start = parseISOmillisZ(raw), start > now { continue }
-        if let raw = grant["ends_at"] as? String, let end = parseISOmillisZ(raw), end < now { continue }
+        if let raw = grant["starts_at"] as? String, let start = parseISOmicroOffset(raw), start > now { continue }
+        if let raw = grant["ends_at"] as? String, let end = parseISOmicroOffset(raw), end < now { continue }
         // Cap before conversion and addition, even for unsigned values larger than Int.max.
         if left.doubleValue >= Double(1000 - total) { return 1000 }
         total += left.intValue
