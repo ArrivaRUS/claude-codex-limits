@@ -2696,6 +2696,209 @@ private func k347AlarmChecks(_ check: C5Check) {
     check(claudeRestored && codexRestored, "K347-18 session alarm baselines advance again when the windows return")
 }
 
+// 3.4.7-В: exercise the actual row formatter and its pure note layout.
+// MoneySummary fixes the inputs without using preferences, real usage or AppKit.
+private func k347MoneyNoteChecks(_ check: C5Check) {
+    let locale = Locale(identifier: "en_US_POSIX")
+    let measure: (String) -> Double = { (text: String) -> Double in Double(text.count) * 3 }
+    for language in ["ru", "en"] {
+        let russian: Bool = language == "ru"
+        let prefix: String = russian ? "в активный день по API: " : "on an active day at API price: "
+        func row(_ product: String, _ title: String, _ amount: Double) -> RemoteMoneyRow {
+            let subscription = HistorySubscription(product: product, title: title, usageDays: [:], accounts: [])
+            let hasSpend: Bool = amount > 0
+            let summary = MoneySummary(days: 35, activeDays: hasSpend ? 1 : 0,
+                usdApi: amount, perCalendarDay: amount / 35, perActiveDay: amount,
+                subMonthly: 200, subEstimated: false)
+            return remoteMoneyRow(subscription, summary: summary, language: language)
+        }
+        func notes(_ rows: [RemoteMoneyRow], width: Double = 1000) -> [String] {
+            remoteMoneyNoteLines(rows, language: language, width: width, measure: measure)
+        }
+
+        let claude = row("claude", "Claude Max", 350.4)
+        let codex = row("codex", "Codex Pro", 190.4)
+        let third = row("claude", "Claude Pro", 60)
+        let zero = row("codex", "Codex Free", 0)
+        let two = [claude, codex]
+        let three = [claude, codex, third]
+
+        let empty: Bool = notes([]).isEmpty
+        let zeroNotes: Bool = notes([zero]).isEmpty
+        let noAmount: Bool = zero.activeAmount == nil
+        let noNumber: Bool = zero.activeUSD == nil
+        check(empty && zeroNotes && noAmount && noNumber,
+              "K347-19 \(language): empty and zero-spend subscriptions have no active-day note")
+
+        let singleFull = prefix + "Claude Max ≈ $350"
+        let singleShort = prefix + "Claude ≈ $350"
+        let singleWrap = [String(prefix.dropLast()), "Claude ≈ $350"]
+        let oneFull: Bool = notes([claude], width: measure(singleFull)) == [singleFull]
+        let oneShort: Bool = notes([claude], width: measure(singleShort)) == [singleShort]
+        let oneWrap: Bool = notes([claude], width: measure(singleShort) - 0.25) == singleWrap
+        check(oneFull && oneShort && oneWrap,
+              "K347-20 \(language): one subscription keeps its full, short and wrapped notes without sum signs")
+
+        let twoFull = prefix + "Claude Max ≈ $350 + Codex Pro ≈ $190 = $540"
+        let reversedFull = prefix + "Codex Pro ≈ $190 + Claude Max ≈ $350 = $540"
+        let twoExact: Bool = notes(two) == [twoFull]
+        let reversedExact: Bool = notes([codex, claude]) == [reversedFull]
+        check(twoExact && reversedExact,
+              "K347-21 \(language): two terms keep input order, two approximations, one plus and one exact result")
+
+        let threeFull = prefix + "Claude Max ≈ $350 + Codex Pro ≈ $190 + Claude Pro ≈ $60 = $600"
+        let threeExact: Bool = notes(three) == [threeFull]
+        check(threeExact, "K347-22 \(language): three ordered terms, including a repeated product, keep all summands and the result")
+
+        let claudeRounded: Bool = claude.activeAmount == "$350"
+        let codexRounded: Bool = codex.activeAmount == "$190"
+        let claudeDigits: Bool = claude.activeUSD == Decimal(350)
+        let codexDigits: Bool = codex.activeUSD == Decimal(190)
+        let wholeText: Bool = claudeRounded && codexRounded
+        let wholeNumbers: Bool = claudeDigits && codexDigits
+        check(wholeText && wholeNumbers && twoExact,
+              "K347-23 \(language): 350.4 and 190.4 sum the stored displayed integers to 540")
+
+        let smallClaude = row("claude", "Claude Max", 1.236)
+        let smallCodex = row("codex", "Codex Pro", 2.346)
+        let smallClaudeText: String = russian ? "$1,24" : "$1.24"
+        let smallCodexText: String = russian ? "$2,35" : "$2.35"
+        let smallSum: String = russian ? "$3,59" : "$3.59"
+        let smallExpected = "\(prefix)Claude Max ≈ \(smallClaudeText) + Codex Pro ≈ \(smallCodexText) = \(smallSum)"
+        let smallClaudeAmount: Bool = smallClaude.activeAmount == smallClaudeText
+        let smallCodexAmount: Bool = smallCodex.activeAmount == smallCodexText
+        let smallClaudeDigits: Bool = smallClaude.activeUSD == Decimal(string: "1.24", locale: locale)
+        let smallCodexDigits: Bool = smallCodex.activeUSD == Decimal(string: "2.35", locale: locale)
+        let smallNote: Bool = notes([smallClaude, smallCodex]) == [smallExpected]
+        let smallText: Bool = smallClaudeAmount && smallCodexAmount
+        let smallNumbers: Bool = smallClaudeDigits && smallCodexDigits
+        check(smallText && smallNumbers && smallNote,
+              "K347-24 \(language): decimal inputs round individually to cents and sum to 3.59")
+
+        // The formatting threshold applies to the input before rounding, so
+        // 9.999 retains two decimal places even though it displays as 10.00.
+        let boundaries: [(usd: Double, digits: String)] = [(9.994, "9.99"), (9.999, "10.00"), (10, "10"), (10.6, "11")]
+        var boundariesMatch: Bool = true
+        for boundary in boundaries {
+            let localized: String = russian ? boundary.digits.replacingOccurrences(of: ".", with: ",") : boundary.digits
+            let expected = "$" + localized
+            let formatted = remoteMoneyDailyParts(boundary.usd, language: language)
+            let formattedRow = row("claude", "Claude Max", boundary.usd)
+            let textMatches: Bool = formatted.text == expected
+            let digitsMatch: Bool = formatted.number == boundary.digits
+            let dailyMatches: Bool = remoteMoneyDaily(boundary.usd, language: language) == expected
+            let rowText: Bool = formattedRow.activeAmount == expected
+            let rowDigits: Bool = formattedRow.activeUSD == Decimal(string: boundary.digits, locale: locale)
+            let formattingMatches: Bool = textMatches && digitsMatch && dailyMatches
+            let rowMatches: Bool = rowText && rowDigits
+            let matches: Bool = formattingMatches && rowMatches
+            if !matches {
+                print("DIAG K347-25 \(language) usd=\(boundary.usd) expected=\(expected) text=\(formatted.text) digits=\(formatted.number) rowMatches=\(rowMatches)")
+            }
+            boundariesMatch = boundariesMatch && matches
+        }
+        check(boundariesMatch, "K347-25 \(language): the shared daily formatter and rounded row digits respect the 10 USD threshold")
+
+        // The same threshold applies to the decimal sum of the displayed terms.
+        let sums: [(first: Double, second: Double, body: String)] = [
+            (4.246, 5.744, "Claude Max ≈ $4.25 + Codex Pro ≈ $5.74 = $9.99"),
+            (4.246, 5.746, "Claude Max ≈ $4.25 + Codex Pro ≈ $5.75 = $10"),
+            (9.994, 0.02, "Claude Max ≈ $9.99 + Codex Pro ≈ $0.02 = $10"),
+            (9.994, 1.6, "Claude Max ≈ $9.99 + Codex Pro ≈ $1.60 = $12")
+        ]
+        var sumsMatch: Bool = true
+        for sum in sums {
+            let a = row("claude", "Claude Max", sum.first)
+            let b = row("codex", "Codex Pro", sum.second)
+            let body: String = russian ? sum.body.replacingOccurrences(of: ".", with: ",") : sum.body
+            let expected = prefix + body
+            let actual = notes([a, b])
+            let matches: Bool = actual == [expected]
+            if !matches { print("DIAG K347-26 \(language) expected=\(expected) actual=\(actual)") }
+            sumsMatch = sumsMatch && matches
+        }
+        check(sumsMatch, "K347-26 \(language): totals below, at and above 10 USD use the daily money format")
+
+        // Deliberately incomplete legacy/manual rows must not enter the equation.
+        let noNumeric = RemoteMoneyRow(product: "codex", title: "Missing numeric amount", monthly: "",
+            apiDaily: "", value: "", editable: false, activeAmount: "$999", activeUSD: nil)
+        let noText = RemoteMoneyRow(product: "claude", title: "Missing text amount", monthly: "",
+            apiDaily: "", value: "", editable: false, activeAmount: nil, activeUSD: Decimal(999))
+        let neitherValid: Bool = notes([zero, noNumeric, noText]).isEmpty
+        let onlyOneValid: Bool = notes([zero, claude, noNumeric, noText]) == [singleFull]
+        let mixedValid: Bool = notes([zero, claude, noNumeric, codex, noText]) == [twoFull]
+        check(neitherValid && onlyOneValid && mixedValid,
+              "K347-27 \(language): zero spend and incomplete rows are excluded from both terms and sum")
+
+        let twoShort = prefix + "Claude ≈ $350 + Codex ≈ $190 = $540"
+        let threeShort = prefix + "Claude ≈ $350 + Codex ≈ $190 + Claude ≈ $60 = $600"
+        let twoWithoutTotal = prefix + "Claude ≈ $350 + Codex ≈ $190"
+        let threeWithoutTotal = prefix + "Claude ≈ $350 + Codex ≈ $190 + Claude ≈ $60"
+        let cases: [(rows: [RemoteMoneyRow], full: String, short: String, wrapped: [String])] = [
+            (two, twoFull, twoShort, [twoWithoutTotal, "= $540"]),
+            (three, threeFull, threeShort, [threeWithoutTotal, "= $600"])
+        ]
+        var limitsMatch: Bool = true
+        for scene in cases {
+            let fullWidth: Double = measure(scene.full)
+            let shortWidth: Double = measure(scene.short)
+            let equalFull: Bool = notes(scene.rows, width: fullWidth) == [scene.full]
+            let justUnderFull: Bool = notes(scene.rows, width: fullWidth - 0.25) == [scene.short]
+            let equalShort: Bool = notes(scene.rows, width: shortWidth) == [scene.short]
+            let justUnderShort: Bool = notes(scene.rows, width: shortWidth - 0.25) == scene.wrapped
+            let fullBoundary: Bool = equalFull && justUnderFull
+            let shortBoundary: Bool = equalShort && justUnderShort
+            let boundariesMatch: Bool = fullBoundary && shortBoundary
+            if !boundariesMatch {
+                print("DIAG K347-28 \(language) rows=\(scene.rows.count) equalFull=\(equalFull) underFull=\(justUnderFull) equalShort=\(equalShort) underShort=\(justUnderShort)")
+            }
+            limitsMatch = limitsMatch && boundariesMatch
+        }
+        check(limitsMatch, "K347-28 \(language): exact-width full and compact lines fit; removing 0.25pt forces the next step including the result")
+
+        let firstLine = prefix + "Claude ≈ $350"
+        let width: Double = measure(firstLine)
+        let twoWrapped = notes(two, width: width)
+        let threeWrapped = notes(three, width: width)
+        let twoExpected = [firstLine, "+ Codex ≈ $190 = $540"]
+        let threeExpected = [firstLine, "+ Codex ≈ $190 + Claude ≈ $60 = $600"]
+        let totalWrapped = notes(three, width: measure(threeWithoutTotal))
+        let totalExpected = [threeWithoutTotal, "= $600"]
+        let twoLines: Bool = twoWrapped == twoExpected
+        let threeLines: Bool = threeWrapped == threeExpected
+        let totalLines: Bool = totalWrapped == totalExpected
+        let twoJoined: Bool = twoWrapped.joined(separator: " ") == twoShort
+        let threeJoined: Bool = threeWrapped.joined(separator: " ") == threeShort
+        let totalJoined: Bool = totalWrapped.joined(separator: " ") == threeShort
+
+        // Long amounts require three real note lines, with the total on its own line.
+        let largeRows = [row("claude", "Claude Max", 3_500_000_000),
+                         row("codex", "Codex Pro", 1_900_000_000),
+                         row("claude", "Claude Pro", 6_000_000_000)]
+        let largeFirst = prefix + "Claude ≈ $3500000000"
+        let largeSecond = "+ Codex ≈ $1900000000 + Claude ≈ $6000000000"
+        let largeExpected = [largeFirst, largeSecond, "= $11400000000"]
+        let largeShort = prefix + "Claude ≈ $3500000000 + Codex ≈ $1900000000 + Claude ≈ $6000000000 = $11400000000"
+        let largeWrapped = notes(largeRows, width: measure(largeFirst))
+        let largeLines: Bool = largeWrapped == largeExpected
+        let largeJoined: Bool = largeWrapped.joined(separator: " ") == largeShort
+        let allLines: Bool = twoLines && threeLines && totalLines && largeLines
+        let allJoined: Bool = twoJoined && threeJoined && totalJoined && largeJoined
+        if !allLines || !allJoined {
+            print("DIAG K347-29 \(language) two=\(twoWrapped) three=\(threeWrapped) total=\(totalWrapped) large=\(largeWrapped)")
+        }
+        check(allLines && allJoined,
+              "K347-29 \(language): wrapped terms and result keep leading signs and reconstruct the complete compact equation")
+
+        let noHeight: Bool = remoteMoneyNotesHeight([]) == 0
+        let oneHeight: Bool = remoteMoneyNotesHeight(notes([claude])) == 12
+        let twoHeight: Bool = remoteMoneyNotesHeight(twoWrapped) == 24
+        let threeHeight: Bool = remoteMoneyNotesHeight(largeWrapped) == 36
+        check(noHeight && oneHeight && twoHeight && threeHeight,
+              "K347-30 \(language): active-day note geometry adds exactly 12pt per line")
+    }
+}
+
 private func k346PublishedMachineDisappears(file: String, machineID: String, now: Date) -> Bool {
     let fm = FileManager.default
     let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-reader-" + UUID().uuidString)
@@ -3148,6 +3351,7 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String
     k345Pricing(check); k345AdvancedModels(check)
     k346ClaudeSessions(check)
     k347SoundModelChecks(check); k347AlarmChecks(check)
+    k347MoneyNoteChecks(check)
     k346MachineAgeChecks(check); k346OwnWriterRetention(check)
     k346StartupCacheChecks(check)
     k346SettingsHeightCheck(check)

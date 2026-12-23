@@ -2121,10 +2121,63 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
         }
     }
     func close(_ a: CGFloat?, _ b: CGFloat) -> Bool { a.map { abs($0 - b) <= 0.5 } ?? false }
+    // Independent note text/geometry oracle for the accepted mockup amounts.
+    // Measure the literal complete equation, then its literal short form, with
+    // the same 9.5pt CoreText font used for drawing. The expected height comes
+    // from those strings, never from the drawn count or product note layout.
+    func notePrefix(_ language: String) -> String {
+        language == "en" ? "on an active day at API price: " : "в активный день по API: "
+    }
+    func noteFits(_ text: String) -> Bool {
+        let attr = ctAttr(text, ctFont(9.5, .regular), cg(.white))
+        let width: CGFloat = lineWidth(CTLineCreateWithAttributedString(attr))
+        return width <= 308
+    }
+    func expectedNotes(language: String, long: Bool = false, one: Bool = false) -> [String] {
+        let prefix = notePrefix(language)
+        let claudeTitle: String = long ? String(repeating: "Ж", count: 32) : "Claude Max"
+        let codexTitle: String = long ? String(repeating: "Ж", count: 32) : "Codex Pro"
+        if one {
+            let full = prefix + codexTitle + " ≈ $190"
+            if noteFits(full) { return [full] }
+            let short = prefix + "Codex ≈ $190"
+            if noteFits(short) { return [short] }
+            return [String(prefix.dropLast()), "Codex ≈ $190"]
+        }
+        let full = "\(prefix)\(claudeTitle) ≈ $350 + \(codexTitle) ≈ $190 = $540"
+        if noteFits(full) { return [full] }
+        let short = prefix + "Claude ≈ $350 + Codex ≈ $190 = $540"
+        if noteFits(short) { return [short] }
+        let beforeResult = prefix + "Claude ≈ $350 + Codex ≈ $190"
+        if noteFits(beforeResult) { return [beforeResult, "= $540"] }
+        let first = prefix + "Claude ≈ $350"
+        let remaining = "+ Codex ≈ $190 = $540"
+        if noteFits(remaining) { return [first, remaining] }
+        return [first, "+ Codex ≈ $190", "= $540"]
+    }
+    func noteStepsMatch(_ notes: [AdvancedDrawElement]) -> Bool {
+        zip(notes, notes.dropFirst()).allSatisfy { (pair: (AdvancedDrawElement, AdvancedDrawElement)) -> Bool in
+            close(pair.0.rect.maxY - pair.1.rect.maxY, 12)
+        }
+    }
+    func noteBoundsMatch(_ notes: [AdvancedDrawElement], height: CGFloat) -> Bool {
+        notes.allSatisfy { (element: AdvancedDrawElement) -> Bool in
+            let right: Bool = element.rect.maxX <= 334.5
+            let bottom: Bool = element.rect.minY >= 0
+            let top: Bool = element.rect.maxY <= height
+            let complete: Bool = !(element.text ?? "").contains("…")
+            return right && bottom && top && complete
+        }
+    }
     func validate(_ result: Rendered, language: String, long: Bool = false, one: Bool = false) {
         let rows = one ? ["codex"] : ["claude", "codex"]
         let history = result.element("history"), selector = result.element("selector"), heading = result.element("history:heading")
-        check(close(history?.rect.height, (one ? 172 : 187) + (long ? 22 : 0)), "C5-26 \(language): actual history height")
+        let expected = expectedNotes(language: language, long: long, one: one)
+        let baseHistoryHeight: CGFloat = one ? 172 : 187
+        let selectorExtra: CGFloat = long ? 22 : 0
+        let notesExtra: CGFloat = CGFloat(expected.count - 1) * 12
+        let expectedHistoryHeight: CGFloat = baseHistoryHeight + selectorExtra + notesExtra
+        check(close(history?.rect.height, expectedHistoryHeight), "C5-26 \(language): actual history height")
         check(close(selector?.rect.maxY, (heading?.rect.maxY ?? 0) - (long ? 22 : 0)), "C5-26 \(language): actual selector top == hy (+22 for long L)")
         let segments = result.hits.filter { $0.id.hasPrefix("histsubscription:") }
         check(segments.count == rows.count && Set(segments.map { $0.rect.minY }).count == 1,
@@ -2143,14 +2196,18 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             let a = result.element("money:claude:0"), b = result.element("money:codex:0")
             check(close(a.map { $0.rect.maxY - (b?.rect.maxY ?? 0) }, 15), "C5-26 \(language): drawn table rows are 15pt apart")
         }
-        let notes = result.elements.filter { $0.id.hasPrefix("note:") }
-        check(notes.count == 1 && notes.allSatisfy { $0.rect.maxX <= 334.5 && $0.rect.minY >= 0 && !($0.text ?? "").contains("…") },
-              "C5-26 \(language): actual active-day note fits fully")
-        let note = notes.first?.text ?? ""
-        let full = (language == "en" ? "on an active day at API price: " : "в активный день по API: ") + (one ? "" : "Claude Max ≈ $350 · ") + "Codex Pro ≈ $190"
-        let fits = lineWidth(CTLineCreateWithAttributedString(ctAttr(full, ctFont(9.5, .regular), cg(.white)))) <= 308
-        check(long || !fits ? ((one || note.contains("Claude ≈")) && note.contains("Codex ≈") && !note.contains("Ж"))
-                            : note == full, "C5-26 \(language): full names before product-name compression")
+        let notes = result.elements.filter { (element: AdvancedDrawElement) -> Bool in element.id.hasPrefix("note:") }
+        let countMatches: Bool = notes.count == expected.count
+        let boundsMatch: Bool = noteBoundsMatch(notes, height: result.height)
+        let stepsMatch: Bool = noteStepsMatch(notes)
+        let fits: Bool = countMatches && boundsMatch && stepsMatch
+        check(fits, "C5-26 \(language): actual active-day note fits fully, with the expected line count and spacing")
+        let actual = notes.map { (element: AdvancedDrawElement) -> String in element.text ?? "" }
+        let textMatches: Bool = actual == expected
+        if !fits || !textMatches {
+            print("DIAG C5-26 \(language) one=\(one) long=\(long) count=\(countMatches) bounds=\(boundsMatch) steps=\(stepsMatch) expected=\(expected) actual=\(actual)")
+        }
+        check(textMatches, "C5-26 \(language): exact note with full names before product-name compression and rounded sum")
         for id in ["footer", "credit"] {
             check(result.element(id).map { $0.rect.minY >= 0 && $0.rect.maxY <= result.height } == true,
                   "C5-26 \(language): actual \(id) entirely inside window")
@@ -2162,14 +2219,19 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
         if let main = render(views, language: language, name: "c5-26-advanced-\(language).png") {
             // 3.4.1: the Codex mockup has no session value, so its 50pt inactive row and
             // 1pt divider are gone: card 176 → 125, window 722 → 671 (owner 2026-11-02).
-            check(close(main.height, 671), "C5-26 \(language): advancedHeight → drawAdvanced window is 671pt")
+            let expected = expectedNotes(language: language)
+            let expectedHeight: CGFloat = 671 + CGFloat(expected.count - 1) * 12
+            check(close(main.height, expectedHeight), "C5-26 \(language): advancedHeight → drawAdvanced window includes the expected note lines")
             check(close(main.element("card:0")?.rect.height, 226) && close(main.element("card:1")?.rect.height, 125),
                   "C5-25 \(language): actual drawn cards are 226/125 without blank footer or empty Codex session")
             validate(main, language: language)
             var long = views
             for i in long.indices { long[i].customCaption = String(repeating: "Ж", count: 32); long[i].caption = long[i].customCaption! }
             if let drawn = render(long, language: language, name: language == "ru" ? "c5-26-long-labels-ru.png" : nil) {
-                check(close(drawn.height - main.height, 22), "C5-26 \(language): real long selector grows whole window by22")
+                let expectedLong = expectedNotes(language: language, long: true)
+                let noteDelta: CGFloat = CGFloat(expectedLong.count - expected.count) * 12
+                let expectedDelta: CGFloat = 22 + noteDelta
+                check(close(drawn.height - main.height, expectedDelta), "C5-26 \(language): real long selector grows whole window by22 plus note line delta")
                 validate(drawn, language: language, long: true)
             }
         }
@@ -2184,12 +2246,30 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
             }
         }
         if let drawn = render(costly, language: language) {
-            let notes = drawn.elements.filter { $0.id.hasPrefix("note:") }
-            check(notes.count > 1 && notes.allSatisfy { $0.rect.maxX <= 334.5 && !($0.text ?? "").contains("…") }
-                  && notes.contains { ($0.text ?? "").hasPrefix("Codex ≈ $") }, "C5-26 actual CoreText overflow moves the whole product item")
-            for i in notes.indices.dropFirst() { check(close(notes[i - 1].rect.maxY - notes[i].rect.maxY, 12), "C5-26 actual wrapped note step12") }
-            check(close(drawn.height, 671 + 22 + CGFloat(notes.count - 1) * 12)
-                  && (drawn.element("credit")?.rect.minY ?? -1) >= 0, "C5-26 wrapped text grows real window with footer")
+            let notes = drawn.elements.filter { (element: AdvancedDrawElement) -> Bool in element.id.hasPrefix("note:") }
+            // The index caps each scaled day/model at 10^15 input tokens.
+            // Claude: $5e9/day. Codex: 31 Sol days at $2e9, two at $1e9,
+            // plus seven Astra days at $10e9, over 33 active days.
+            // The rounded terms sum to $9060606061.
+            let first = notePrefix(language) + "Claude ≈ $5000000000"
+            let expected = [first, "+ Codex ≈ $4060606061 = $9060606061"]
+            let actual = notes.map { (element: AdvancedDrawElement) -> String in element.text ?? "" }
+            let textMatches: Bool = actual == expected
+            let boundsMatch: Bool = noteBoundsMatch(notes, height: drawn.height)
+            let movesCodex: Bool = notes.contains { (element: AdvancedDrawElement) -> Bool in
+                (element.text ?? "").hasPrefix("+ Codex ≈ $")
+            }
+            let fits: Bool = textMatches && boundsMatch && movesCodex
+            let stepsMatch: Bool = notes.count == expected.count && noteStepsMatch(notes)
+            check(fits, "C5-26 actual CoreText overflow moves the whole product item with its leading plus and exact sum")
+            check(stepsMatch, "C5-26 actual wrapped note step12")
+            let expectedHeight: CGFloat = 671 + 22 + CGFloat(expected.count - 1) * 12
+            let heightMatches: Bool = close(drawn.height, expectedHeight)
+            let creditFits: Bool = (drawn.element("credit")?.rect.minY ?? -1) >= 0
+            check(heightMatches && creditFits, "C5-26 wrapped text grows real window with footer")
+            if !fits || !stepsMatch || !heightMatches || !creditFits {
+                print("DIAG C5-26 \(language) costly bounds=\(boundsMatch) steps=\(stepsMatch) height=\(drawn.height) expectedHeight=\(expectedHeight) credit=\(creditFits) expected=\(expected) actual=\(actual)")
+            }
         }
         var offline = views
         for i in offline.indices {
