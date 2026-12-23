@@ -1366,9 +1366,17 @@ private struct K347CreditsRender {
 }
 
 private func k347CreditRegionEqual(_ first: K347CreditsRender, _ second: K347CreditsRender, _ rect: CGRect) -> Bool? {
-    let pixels = CGRect(x: rect.minX * 2, y: rect.minY * 2, width: rect.width * 2, height: rect.height * 2).integral
-    guard pixels.width > 0, pixels.height > 0,
-          let firstImage = first.image, let secondImage = second.image,
+    // Select only whole pixels contained in the requested region. Rounding
+    // outward would include neighboring pixels at fractional badge edges.
+    let left: CGFloat = ceil(rect.minX * 2)
+    let top: CGFloat = ceil(rect.minY * 2)
+    let right: CGFloat = floor(rect.maxX * 2)
+    let bottom: CGFloat = floor(rect.maxY * 2)
+    let nonemptyX: Bool = right > left
+    let nonemptyY: Bool = bottom > top
+    guard nonemptyX, nonemptyY else { return nil }
+    let pixels = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+    guard let firstImage = first.image, let secondImage = second.image,
           let a = firstImage.cropping(to: pixels), let b = secondImage.cropping(to: pixels) else { return nil }
     let width: Int = Int(pixels.width)
     let height: Int = Int(pixels.height)
@@ -1402,15 +1410,16 @@ private func k347CreditBadge(_ slot: CGRect, count: Int, header: Bool) -> CGRect
 
 private func k347CreditBadgeMatches(_ actual: K347CreditsRender, _ control: K347CreditsRender,
                                     slot: CGRect, badge: CGRect, checkID: String) -> Bool {
-    // Require changed pixels at each of the four expected edges, plus no
-    // changed pixels in the surrounding band. This checks position, width
-    // and the 16pt height without relying on font antialiasing colours.
-    let band = CGRect(x: slot.minX + 10, y: badge.minY - 2, width: slot.width - 20, height: badge.height + 4)
+    // Compare the changed interior strips and the unchanged exterior with
+    // a 1pt (2px at @2x) safety gap around the antialiased capsule boundary.
+    // A centred half-point-wide capsule can end inside a physical pixel.
+    let gap: CGFloat = 1
+    let band = CGRect(x: slot.minX + 10, y: badge.minY - 3, width: slot.width - 20, height: badge.height + 6)
     let outside = [
-        CGRect(x: band.minX, y: band.minY, width: band.width, height: 2),
-        CGRect(x: band.minX, y: badge.maxY, width: band.width, height: 2),
-        CGRect(x: band.minX, y: badge.minY, width: badge.minX - band.minX, height: badge.height),
-        CGRect(x: badge.maxX, y: badge.minY, width: band.maxX - badge.maxX, height: badge.height)
+        CGRect(x: band.minX, y: band.minY, width: band.width, height: badge.minY - gap - band.minY),
+        CGRect(x: band.minX, y: badge.maxY + gap, width: band.width, height: band.maxY - badge.maxY - gap),
+        CGRect(x: band.minX, y: badge.minY, width: badge.minX - gap - band.minX, height: badge.height),
+        CGRect(x: badge.maxX + gap, y: badge.minY, width: band.maxX - badge.maxX - gap, height: badge.height)
     ]
     let edges = [
         CGRect(x: badge.midX - 2, y: badge.minY, width: 4, height: 2),
@@ -1854,6 +1863,9 @@ private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
     let defaults = UserDefaults.standard
     let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
     var prefs = saved
+    prefs["lang"] = "ru"
+    prefs["sound7d"] = false
+    prefs["reachedOn"] = false
     prefs.removeValue(forKey: "sound5h")
     prefs.removeValue(forKey: "sound5hChoice")
     defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
@@ -1865,7 +1877,7 @@ private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
         defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
     }
     // Store the two preferences outside the argument domain so a product write
-    // during hiding cannot be masked by an override.
+    // during hiding or loss of the account's session cannot be masked by an override.
     defaults.set(true, forKey: "sound5h")
     defaults.set("drop", forKey: "sound5hChoice")
     func preserved() -> Bool {
@@ -1874,12 +1886,19 @@ private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
         return enabled && choice
     }
     let fullFrame = k347SoundFrame(showSession: true)
-    // Hide the only account with a session, leaving that account in allViews.
-    let compactFrame = RemoteAccountFrame(now: fullFrame.now, sync: fullFrame.sync,
+    // Hiding the only session account leaves it in allViews. A compact
+    // rendering requires the session to disappear from its data as well.
+    let hiddenFrame = RemoteAccountFrame(now: fullFrame.now, sync: fullFrame.sync,
         allViews: fullFrame.allViews, visibleViews: [fullFrame.allViews[1]], displayedViews: [fullFrame.allViews[1]])
+    let weeklyFrame = k347SoundFrame(showSession: false)
+    let compactFrame = RemoteAccountFrame(now: weeklyFrame.now, sync: weeklyFrame.sync,
+        allViews: weeklyFrame.allViews, visibleViews: [weeklyFrame.allViews[1]], displayedViews: [weeklyFrame.allViews[1]])
     let full = k347RenderSounds(frame: fullFrame)
     _ = soundsSummary(frame: fullFrame)
     let savedFull: Bool = preserved()
+    let hidden = k347RenderSounds(frame: hiddenFrame)
+    let hiddenSummary: String = soundsSummary(frame: hiddenFrame)
+    let savedHidden: Bool = preserved()
     let compact = k347RenderSounds(frame: compactFrame)
     _ = soundsSummary(frame: compactFrame)
     let savedCompact: Bool = preserved()
@@ -1889,6 +1908,20 @@ private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
 
     let compactExpected = k347ExpectedHits(showSession: false, height: 504)
     let fullExpected = k347ExpectedHits(showSession: true, height: 540)
+    let hiddenRule: Bool = soundsShowSessionControls(frame: hiddenFrame)
+    let hiddenHeight: Bool = hidden.height == 540
+    let hiddenImage: Bool = hidden.image?.height == 1080
+    let hiddenSummaryMatches: Bool = hiddenSummary == "сброс 5 ч"
+    let hiddenToggle: Bool = hidden.hits.contains { (hit: Hit) -> Bool in hit.id == "toggle:sound5h" }
+    let hiddenGeometry: Bool = k347HitsMatch(hidden.hits, fullExpected)
+    let hiddenLayout: Bool = hiddenHeight && hiddenImage && hiddenGeometry
+    let hiddenControls: Bool = hiddenRule && hiddenSummaryMatches && hiddenToggle
+    let hiddenMatches: Bool = hiddenLayout && hiddenControls
+    if !hiddenMatches {
+        print("DIAG K347-51 rule=\(hiddenRule) height=\(hidden.height) image=\(hiddenImage) summary=\(hiddenSummary) toggle=\(hiddenToggle) geometry=\(hiddenGeometry)")
+    }
+    check(hiddenMatches, "K347-51 hidden session account retains full Sounds, 5 h summary and session toggle")
+
     let compactHeight: Bool = compact.height == 504
     let compactCount: Bool = compact.hits.count == 23
     let compactImage: Bool = compact.image?.height == 1008
@@ -1935,9 +1968,9 @@ private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
 
     let returnedHeight: Bool = returned.height == 540
     let returnedGeometry: Bool = k347HitsMatch(returned.hits, fullExpected)
-    let preferencesPreserved: Bool = savedFull && savedCompact && savedReturned
+    let preferencesPreserved: Bool = savedFull && savedHidden && savedCompact && savedReturned
     check(preferencesPreserved && compactLayout && returnedHeight && returnedGeometry,
-          "K347-10 show-hide-show preserves stored sound5h and sound5hChoice")
+          "K347-10 hiding, losing and restoring the session preserves stored sound5h and sound5hChoice")
     let fullLayout: Bool = fullHeight && fullImage && fullCount && fullGeometry
     let reachedLayout: Bool = reachedGeometry && reachedShift && pageShift
     let restoredLayout: Bool = returnedHeight && returnedGeometry && preferencesPreserved
@@ -1948,7 +1981,7 @@ private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
         print("DIAG K347-06 compactColumns=\(compactColumns) actual=\(compactReset)")
         print("DIAG K347-07 height=\(full.height) count=\(full.hits.count) geometry=\(fullGeometry) image=\(fullImage)")
         print("DIAG K347-08 geometry=\(reachedGeometry) shift=\(reachedShift) pageShift=\(pageShift)")
-        print("DIAG K347-10 full=\(savedFull) hidden=\(savedCompact) returned=\(savedReturned) returnedHeight=\(returnedHeight) geometry=\(returnedGeometry)")
+        print("DIAG K347-10 full=\(savedFull) hidden=\(savedHidden) compact=\(savedCompact) returned=\(savedReturned) returnedHeight=\(returnedHeight) geometry=\(returnedGeometry)")
     }
 }
 
@@ -2125,7 +2158,7 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     controller.update(claude: session, codex: weekly, interval: 1800, updated: now)
     let grew: Bool = heightMatches(540)
 
-    // A visibility change, including a foreign account, uses the same refresh path.
+    // A change to the remote account's quota data uses the same refresh path.
     let remote = c3PreviewView()
     REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
     controller.refreshContentLayout()
@@ -2149,7 +2182,18 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     prefs["hiddenAccounts"] = [remote.label!]
     defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
     controller.refreshContentLayout()
-    let remoteHidden: Bool = heightMatches(504)
+    let remoteHidden: Bool = heightMatches(540)
+    let hiddenDrew: Bool = drawFixture()
+    let hiddenHits: Bool = hitsMatch(true, height: 540)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [remoteWeek]
+    controller.refreshContentLayout()
+    let hiddenSessionLost: Bool = heightMatches(504)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
+    controller.refreshContentLayout()
+    let hiddenAccountDeparted: Bool = heightMatches(504)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
+    controller.refreshContentLayout()
+    let hiddenSessionReturned: Bool = heightMatches(540)
     prefs["hiddenAccounts"] = [String]()
     defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
     controller.refreshContentLayout()
@@ -2159,12 +2203,13 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     controller.refreshContentLayout()
     let toleranceOK: Bool = keepsFractionalFrame("K347-11")
     let dataResizes: Bool = full && shrunk && grew
-    let visibilityResizes: Bool = remoteFull && remoteHidden && remoteReturned
-    let resizes: Bool = dataResizes && visibilityResizes && toleranceOK
+    let visibilityStable: Bool = remoteFull && remoteHidden && hiddenDrew && hiddenHits && remoteReturned
+    let hiddenDataResizes: Bool = hiddenSessionLost && hiddenAccountDeparted && hiddenSessionReturned
+    let resizes: Bool = dataResizes && visibilityStable && hiddenDataResizes && toleranceOK
     if !resizes {
-        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) returned=\(remoteReturned) tolerance=\(toleranceOK)")
+        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) drew=\(hiddenDrew) hits=\(hiddenHits) lost=\(hiddenSessionLost) departed=\(hiddenAccountDeparted) restoredHidden=\(hiddenSessionReturned) returned=\(remoteReturned) tolerance=\(toleranceOK)")
     }
-    check(resizes, "K347-11 open Sounds follows quota and visibility changes and preserves size within 0.5pt")
+    check(resizes, "K347-11 open Sounds follows quota changes even for hidden accounts, retains full layout on hiding and preserves size within 0.5pt")
 
     // Stable-height refresh prepares the account frame without resizing/drawing.
     // Change data before the explicit draw, then measure and draw the new frame.

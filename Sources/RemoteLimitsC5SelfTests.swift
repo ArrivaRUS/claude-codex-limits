@@ -2491,12 +2491,13 @@ private func k346ClaudeSessions(_ check: C5Check) {
     k346WeeklyPanelHeightCheck(check)
 }
 
-// 3.4.7-A: sound controls follow the visible quota cards, including gist-only accounts.
+// 3.4.7-A: sound controls follow all accounts, including hidden and gist-only accounts.
 private func k347GistVisibilityChecks(_ check: C5Check, cache: SyncRemoteCache, weekly: LimitData, label: String) {
     let empty = LimitData(present: false)
     let sync = ReaderSyncState(phase: .on, lastReadOkAt: C5_NOW)
-    func frame(_ local: LimitData, ids: [String: String], hidden: Set<String>) -> RemoteAccountFrame {
-        remoteAccountFrame(local: (local, empty), localIds: ids, remote: cache, hidden: hidden,
+    func frame(_ local: LimitData, ids: [String: String], hidden: Set<String>,
+               remote: SyncRemoteCache? = nil) -> RemoteAccountFrame {
+        remoteAccountFrame(local: (local, empty), localIds: ids, remote: remote ?? cache, hidden: hidden,
             menu: [:], sync: sync, now: C5_NOW)
     }
     let gistOnly = frame(empty, ids: [:], hidden: [])
@@ -2510,21 +2511,39 @@ private func k347GistVisibilityChecks(_ check: C5Check, cache: SyncRemoteCache, 
     let selectedIsLocal: Bool = mixed.displayedViews.first?.isLocal == true
     let selectedHasNoSession: Bool = mixed.displayedViews.first?.data.hasSessionWindow == false
     let mixedShown: Bool = soundsShowSessionControls(frame: mixed)
+    let gistHidden = frame(empty, ids: [:], hidden: [label])
+    let hiddenGistRetained: Bool = gistHidden.allViews.count == 1
+    let hiddenGistInvisible: Bool = gistHidden.visibleViews.isEmpty
+    let hiddenGistShown: Bool = soundsShowSessionControls(frame: gistHidden)
+    let hiddenGistHeight: Bool = soundsPageHeight(frame: gistHidden) == 540
     let gistMatches: Bool = gistVisible && gistRemote && gistSession && gistShown
     let menuMatches: Bool = mixedCount && selectedIsLocal && selectedHasNoSession && mixedShown
-    check(gistMatches && menuMatches, "K347-02 a gist-only session and a visible session outside the menu selection expose controls")
+    let hiddenGistMatches: Bool = hiddenGistRetained && hiddenGistInvisible && hiddenGistShown && hiddenGistHeight
+    check(gistMatches && menuMatches && hiddenGistMatches,
+          "K347-02 gist-only sessions expose controls even when hidden or outside the menu selection")
 
     let hidden = frame(weekly, ids: ownIDs, hidden: [label])
+    let departed = frame(weekly, ids: ownIDs, hidden: [label], remote: SyncRemoteCache())
+    let returnedHidden = frame(weekly, ids: ownIDs, hidden: [label])
     let returned = frame(weekly, ids: ownIDs, hidden: [])
     let allRetained: Bool = hidden.allViews.count == 2
-    let onlyWeekVisible: Bool = hidden.visibleViews.count == 1
-    let hiddenRule: Bool = !soundsShowSessionControls(frame: hidden)
-    let hiddenHeight: Bool = soundsPageHeight(frame: hidden) == 504
+    let oneVisible: Bool = hidden.visibleViews.count == 1
+    let onlyWeekVisible: Bool = hidden.visibleViews.first?.data.hasSessionWindow == false
+    let hiddenRule: Bool = soundsShowSessionControls(frame: hidden)
+    let hiddenHeight: Bool = soundsPageHeight(frame: hidden) == 540
+    let onlyWeekRemains: Bool = departed.allViews.count == 1
+    let departedRule: Bool = !soundsShowSessionControls(frame: departed)
+    let departedHeight: Bool = soundsPageHeight(frame: departed) == 504
+    let returnedHiddenRule: Bool = soundsShowSessionControls(frame: returnedHidden)
+    let returnedHiddenHeight: Bool = soundsPageHeight(frame: returnedHidden) == 540
     let restoredRule: Bool = soundsShowSessionControls(frame: returned)
     let restoredHeight: Bool = soundsPageHeight(frame: returned) == 540
-    let hiddenMatches: Bool = allRetained && onlyWeekVisible && hiddenRule && hiddenHeight
-    check(hiddenMatches && restoredRule && restoredHeight,
-          "K347-03 hiding and showing the sole session account compacts and restores Sounds")
+    let visibilityMatches: Bool = allRetained && oneVisible && onlyWeekVisible
+    let hiddenMatches: Bool = hiddenRule && hiddenHeight
+    let departedMatches: Bool = onlyWeekRemains && departedRule && departedHeight
+    let returnedMatches: Bool = returnedHiddenRule && returnedHiddenHeight && restoredRule && restoredHeight
+    check(visibilityMatches && hiddenMatches && departedMatches && returnedMatches,
+          "K347-03 hiding keeps Sounds full; departure of the sole session account compacts it until the account returns")
 }
 
 private func k347SoundModelChecks(_ check: C5Check) {
@@ -2543,7 +2562,7 @@ private func k347SoundModelChecks(_ check: C5Check) {
     let emptyHeight: Bool = soundsPageHeight(frame: noViews) == 504
     let weekHeight: Bool = soundsPageHeight(frame: weeks) == 504
     check(emptyRule && weekRule && emptyHeight && weekHeight,
-          "K347-01 empty and weekly-only visible cards have compact Sounds")
+          "K347-01 empty and weekly-only accounts have compact Sounds")
 
     let pending = LimitData(refreshInFlight: true)
     let pendingClaude = frame([k346View(pending)])
@@ -2801,12 +2820,17 @@ private func k347MoneyNoteChecks(_ check: C5Check) {
         }
         check(boundariesMatch, "K347-25 \(language): the shared daily formatter and rounded row digits respect the 10 USD threshold")
 
-        // The same threshold applies to the decimal sum of the displayed terms.
+        // The exact displayed sum retains cents at any magnitude, and
+        // keeps two places below $10 even for an integral result.
         let sums: [(first: Double, second: Double, body: String)] = [
             (4.246, 5.744, "Claude Max ≈ $4.25 + Codex Pro ≈ $5.74 = $9.99"),
             (4.246, 5.746, "Claude Max ≈ $4.25 + Codex Pro ≈ $5.75 = $10"),
-            (9.994, 0.02, "Claude Max ≈ $9.99 + Codex Pro ≈ $0.02 = $10"),
-            (9.994, 1.6, "Claude Max ≈ $9.99 + Codex Pro ≈ $1.60 = $12")
+            (9.994, 0.02, "Claude Max ≈ $9.99 + Codex Pro ≈ $0.02 = $10.01"),
+            (9.994, 1.6, "Claude Max ≈ $9.99 + Codex Pro ≈ $1.60 = $11.59"),
+            (350.4, 1.6, "Claude Max ≈ $350 + Codex Pro ≈ $1.60 = $351.60"),
+            (1.236, 2.346, "Claude Max ≈ $1.24 + Codex Pro ≈ $2.35 = $3.59"),
+            (2.5, 2.5, "Claude Max ≈ $2.50 + Codex Pro ≈ $2.50 = $5.00"),
+            (350.4, 190.4, "Claude Max ≈ $350 + Codex Pro ≈ $190 = $540")
         ]
         var sumsMatch: Bool = true
         for sum in sums {
@@ -2819,7 +2843,7 @@ private func k347MoneyNoteChecks(_ check: C5Check) {
             if !matches { print("DIAG K347-26 \(language) expected=\(expected) actual=\(actual)") }
             sumsMatch = sumsMatch && matches
         }
-        check(sumsMatch, "K347-26 \(language): totals below, at and above 10 USD use the daily money format")
+        check(sumsMatch, "K347-26 \(language): exact totals keep nonzero cents and two places below 10 USD")
 
         // Deliberately incomplete legacy/manual rows must not enter the equation.
         let noNumeric = RemoteMoneyRow(product: "codex", title: "Missing numeric amount", monthly: "",

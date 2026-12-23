@@ -161,7 +161,8 @@ class TestClaudeResetCredits(unittest.TestCase):
                     http = stack.enter_context(mock.patch.object(common, "http", return_value=response))
                     data = limits.fetch_claude()
                     http.assert_called_once()
-                    url, method, headers = http.call_args.args[:3]
+                    args, kwargs = http.call_args
+                    url, method, headers = args[:3]
                     self.assertEqual(url, LIVE_URL)
                     self.assertNotIn("reset_rate_limits", url)
                     self.assertEqual(method, "GET")
