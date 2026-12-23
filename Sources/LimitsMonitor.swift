@@ -4779,13 +4779,12 @@ private struct AccountSettingsLayout {
     var syncCap: CGFloat, syncTop: CGFloat, soundsTop: CGFloat
     var aboutCap: CGFloat { soundsTop + SET_ROW_H + SET_GAP }
 }
-private func accountSettingsLayout() -> AccountSettingsLayout {
-    if let frame = REMOTE_ACCOUNT_FRAME { return accountSettingsLayout(frame: frame) }
+private func settingsAccountFrame() -> RemoteAccountFrame {
+    if let frame = REMOTE_ACCOUNT_FRAME { return frame }
     let snapshot = readerLocalSnapshot.snapshot()
-    let frame = captureAccountFrame(snapshot.local.0, snapshot.local.1, now: remoteRenderNow())
-    return accountSettingsLayout(frame: frame)
+    return captureAccountFrame(snapshot.local.0, snapshot.local.1, now: remoteRenderNow())
 }
-private func accountSettingsLayout(frame: RemoteAccountFrame) -> AccountSettingsLayout {
+private func accountSettingsLayout(frame: RemoteAccountFrame = settingsAccountFrame()) -> AccountSettingsLayout {
     let views = remoteSortedPresentationViews(views: frame.allViews.map { remotePresentationView($0, sync: frame.sync, now: frame.now) }, language: appLang())
     let model = remoteSettingsModel(views: views, hidden: hiddenAccounts(),
         polling: ["claude": productEnabled("claude"), "codex": productEnabled("codex")],
@@ -4812,16 +4811,39 @@ func setSndTop() -> CGFloat { accountSettingsLayout().soundsTop }
 func setAboutCap() -> CGFloat { accountSettingsLayout().aboutCap }
 /// On the sounds screen the first caption sits where «ОБЩИЕ» sits in Settings.
 func setCap1() -> CGFloat { 50 }
-func soundsPageHeight() -> CGFloat {
-    let c2top = setC1Top() + SET_ROW_H * 2 + SET_GAP + SET_CAP_H
-    let cardBbottom = c2top + SET_SOUND_ROW_H * CGFloat(RESET_SOUNDS.count)
-    let c3top = cardBbottom + SET_GAP + SET_CAP_H
-    return c3top + SET_ROW_H + SET_SOUND_ROW_H * CGFloat(REACHED_SOUNDS.count) + 16
+
+func soundsShowSessionControls(frame: RemoteAccountFrame) -> Bool {
+    for view in frame.visibleViews {
+        let showsSession: Bool = limitShowsSessionRow(product: view.product, data: view.data)
+        if showsSession { return true }
+    }
+    return false
 }
-func soundsSummary() -> String {
+
+private struct SoundsPageLayout {
+    let showSession: Bool
+    var togglesHeight: CGFloat { showSession ? SET_ROW_H * 2 : SET_ROW_H }
+    var resetCaption: CGFloat { setC1Top() + togglesHeight + SET_GAP }
+    var resetTop: CGFloat { resetCaption + SET_CAP_H }
+    var resetHeight: CGFloat { SET_SOUND_ROW_H * CGFloat(RESET_SOUNDS.count) }
+    var reachedCaption: CGFloat { resetTop + resetHeight + SET_GAP }
+    var reachedTop: CGFloat { reachedCaption + SET_CAP_H }
+    var reachedHeight: CGFloat { SET_ROW_H + SET_SOUND_ROW_H * CGFloat(REACHED_SOUNDS.count) }
+    var height: CGFloat { reachedTop + reachedHeight + 16 }
+}
+
+func soundsPageHeight(frame: RemoteAccountFrame = settingsAccountFrame()) -> CGFloat {
+    let showSession: Bool = soundsShowSessionControls(frame: frame)
+    return SoundsPageLayout(showSession: showSession).height
+}
+func soundsSummary(frame: RemoteAccountFrame = settingsAccountFrame()) -> String {
     let d = UserDefaults.standard
     var parts: [String] = []
-    switch (d.bool(forKey: "sound5h"), d.bool(forKey: "sound7d")) {
+    let showSession: Bool = soundsShowSessionControls(frame: frame)
+    let sessionEnabled: Bool = d.bool(forKey: "sound5h")
+    let sessionReset: Bool = showSession && sessionEnabled
+    let weekReset: Bool = d.bool(forKey: "sound7d")
+    switch (sessionReset, weekReset) {
     case (true, true):  parts.append(tr("сброс 5 ч и недели", "5 h & week reset"))
     case (true, false): parts.append(tr("сброс 5 ч", "5 h reset"))
     case (false, true): parts.append(tr("сброс недели", "week reset"))
@@ -4850,6 +4872,12 @@ func panelMainHeight(_ claude: LimitData, _ codex: LimitData) -> CGFloat {
 enum PanelMode: Equatable {
     case main, settings, sounds, whatsnew, claudeFix
     case remoteSignIn(ClaudeFixCopy)
+
+    var usesSettingsFrame: Bool {
+        let isSettings: Bool = self == .settings
+        let isSounds: Bool = self == .sounds
+        return isSettings || isSounds
+    }
 }
 let APP_VERSION = "3.4.6"
 let APP_AUTHOR = "Alex Kovalev"
@@ -6997,10 +7025,7 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
     let textHi = gray(1, 0.95), textMid = gray(1, 0.5), textLo = gray(1, 0.34)
     let orange = NSColor(srgbRed: 1.0, green: 0.62, blue: 0.18, alpha: 1)
     let d = UserDefaults.standard
-    let settings = accountSettingsLayout()
-    let SET_TRAY_CAP = settings.trayCap, SET_TRAY_TOP = settings.trayTop, SET_TRAY_H = settings.trayHeight
-    let SET_SUB_CAP = settings.subCap, SET_SUB_TOP = settings.subTop, SET_SUB_H = settings.subHeight
-    let SET_SYNC_CAP = settings.syncCap, SET_SYNC_TOP = settings.syncTop
+    let accountFrame = settingsAccountFrame()
 
     func rectTL(_ x: CGFloat, _ topY: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
         CGRect(x: x, y: H - topY - h, width: w, height: h)
@@ -7060,8 +7085,10 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
     text(attr(soundsPage ? tr("Звуки", "Sounds") : tr("Настройки", "Settings"), 16, .semibold, textHi), x: pad + 24, topY: pad)
     if soundsPage {
     // section 2 — reset-sound master toggles
+    let showSession: Bool = soundsShowSessionControls(frame: accountFrame)
+    let layout = SoundsPageLayout(showSession: showSession)
     text(attr(tr("ВКЛЮЧИТЬ ЗВУК ПРИ СБРОСЕ", "PLAY A SOUND ON RESET"), 9.5, .semibold, textLo), x: pad + 2, topY: setCap1())
-    let c1top: CGFloat = setC1Top(), rowH: CGFloat = SET_ROW_H, c1H = rowH * 2
+    let c1top: CGFloat = setC1Top(), rowH: CGFloat = SET_ROW_H, c1H = layout.togglesHeight
     roundFill(rectTL(cardX, c1top, cardW, c1H), 12, gray(1, 0.04)); roundStroke(rectTL(cardX, c1top, cardW, c1H), 12, gray(1, 0.06), 1)
     func toggleRow(_ rowTop: CGFloat, _ icon: String, _ label: String, _ key: String) {
         drawSF(ctx, icon, in: rectTL(cardX + 15, rowTop + (rowH - 16) / 2, 16, 16), textMid)
@@ -7071,17 +7098,24 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
         drawToggle(tRect, d.bool(forKey: key))
         hits.append(Hit(id: "toggle:\(key)", rect: rectTL(cardX, rowTop, cardW, rowH)))
     }
-    toggleRow(c1top, "clock", tr("5-часовой лимит (сессия)", "5-hour limit (session)"), "sound5h")
-    hdiv(cardX + 42, cardX + cardW, c1top + rowH)
-    toggleRow(c1top + rowH, "calendar", tr("Недельный лимит", "Weekly limit"), "sound7d")
+    let weekTop: CGFloat = c1top + c1H - rowH
+    if showSession {
+        toggleRow(c1top, "clock", tr("5-часовой лимит (сессия)", "5-hour limit (session)"), "sound5h")
+        hdiv(cardX + 42, cardX + cardW, weekTop)
+    }
+    toggleRow(weekTop, "calendar", tr("Недельный лимит", "Weekly limit"), "sound7d")
 
-    // section 3 — per-event sound choice (two radio columns: 5h | weekly)
-    let cap2 = c1top + c1H + 14
+    // section 3 — per-event sound choice
+    let cap2 = layout.resetCaption
     text(attr(tr("ЗВУК", "SOUND"), 9.5, .semibold, textLo), x: pad + 2, topY: cap2)
-    let dot7cx = cardX + cardW - 22, dot5cx = cardX + cardW - 54, playcx = cardX + cardW - 86
-    text(attr(tr("5ч", "5h"), 9.5, .regular, textLo), x: dot5cx, topY: cap2, align: 1)
-    text(attr(tr("нед", "wk"), 9.5, .regular, textLo), x: dot7cx, topY: cap2, align: 1)
-    let c2top = cap2 + 16, sRowH: CGFloat = 29, c2H = sRowH * CGFloat(RESET_SOUNDS.count)
+    let dot7cx = cardX + cardW - 22, dot5cx = cardX + cardW - 54
+    let singlePlayCX: CGFloat = cardX + cardW - 52
+    let playcx: CGFloat = showSession ? cardX + cardW - 86 : singlePlayCX
+    if showSession {
+        text(attr(tr("5ч", "5h"), 9.5, .regular, textLo), x: dot5cx, topY: cap2, align: 1)
+        text(attr(tr("нед", "wk"), 9.5, .regular, textLo), x: dot7cx, topY: cap2, align: 1)
+    }
+    let c2top = layout.resetTop, sRowH: CGFloat = SET_SOUND_ROW_H, c2H = layout.resetHeight
     roundFill(rectTL(cardX, c2top, cardW, c2H), 12, gray(1, 0.04)); roundStroke(rectTL(cardX, c2top, cardW, c2H), 12, gray(1, 0.06), 1)
     func dot(_ cx: CGFloat, _ centerTop: CGFloat, _ on: Bool) {
         let r: CGFloat = 7, rect = CGRect(x: cx - r, y: H - centerTop - r, width: 2 * r, height: 2 * r)
@@ -7095,17 +7129,20 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
         text(attr(s.name, 13, .regular, textHi), x: cardX + 38, topY: rt + (sRowH - 13) / 2 - 1)
         drawSF(ctx, "play.fill", in: CGRect(x: playcx - 6, y: H - cTop - 6, width: 12, height: 12), textLo)
         hits.append(Hit(id: "preview:\(s.id)", rect: rectTL(cardX, rt, playcx + 8 - cardX, sRowH)))
-        dot(dot5cx, cTop, s.id == cur5)
-        hits.append(Hit(id: "set5:\(s.id)", rect: CGRect(x: dot5cx - 13, y: H - cTop - 13, width: 26, height: 26)))
+        if showSession {
+            let selected5: Bool = s.id == cur5
+            dot(dot5cx, cTop, selected5)
+            hits.append(Hit(id: "set5:\(s.id)", rect: CGRect(x: dot5cx - 13, y: H - cTop - 13, width: 26, height: 26)))
+        }
         dot(dot7cx, cTop, s.id == cur7)
         hits.append(Hit(id: "set7:\(s.id)", rect: CGRect(x: dot7cx - 13, y: H - cTop - 13, width: 26, height: 26)))
         if i < RESET_SOUNDS.count - 1 { hdiv(cardX + 38, cardX + cardW, rt + sRowH) }
     }
 
     // section 4 — limit-reached sound (any 5h/weekly/per-model limit hit)
-    let capC = c2top + c2H + 14
+    let capC = layout.reachedCaption
     text(attr(tr("ПРИ ДОСТИЖЕНИИ ЛЮБОГО ЛИМИТА", "WHEN ANY LIMIT IS REACHED"), 9.5, .semibold, textLo), x: pad + 2, topY: capC)
-    let c3top = capC + 16, toggleH: CGFloat = 36, c3H = toggleH + sRowH * CGFloat(REACHED_SOUNDS.count)
+    let c3top = layout.reachedTop, toggleH: CGFloat = SET_ROW_H, c3H = layout.reachedHeight
     roundFill(rectTL(cardX, c3top, cardW, c3H), 12, gray(1, 0.04)); roundStroke(rectTL(cardX, c3top, cardW, c3H), 12, gray(1, 0.06), 1)
     drawSF(ctx, "exclamationmark.triangle", in: rectTL(cardX + 15, c3top + (toggleH - 16) / 2, 16, 16), textMid)
     text(attr(tr("Звук при достижении лимита", "Sound when a limit is reached"), 13, .regular, textHi), x: cardX + 42, topY: c3top + (toggleH - 13) / 2 - 1)
@@ -7115,7 +7152,7 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
         hits.append(Hit(id: "toggle:reachedOn", rect: rectTL(cardX, c3top, cardW, toggleH)))
     }
     hdiv(cardX + 14, cardX + cardW, c3top + toggleH)
-    let curR = reachedId(), rDotcx = cardX + cardW - 22, rPlaycx = cardX + cardW - 52
+    let curR = reachedId(), rDotcx = dot7cx, rPlaycx = singlePlayCX
     for (i, s) in REACHED_SOUNDS.enumerated() {
         let rt = c3top + toggleH + CGFloat(i) * sRowH, cTop = rt + sRowH / 2
         drawSF(ctx, "music.note", in: rectTL(cardX + 15, rt + (sRowH - 14) / 2, 12, 14), textMid)
@@ -7129,6 +7166,11 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
 
         return hits
     }
+
+    let settings = accountSettingsLayout(frame: accountFrame)
+    let SET_TRAY_CAP = settings.trayCap, SET_TRAY_TOP = settings.trayTop, SET_TRAY_H = settings.trayHeight
+    let SET_SUB_CAP = settings.subCap, SET_SUB_TOP = settings.subTop, SET_SUB_H = settings.subHeight
+    let SET_SYNC_CAP = settings.syncCap, SET_SYNC_TOP = settings.syncTop
 
     // section 0 — general: interface language + launch at login
     text(attr(tr("ОБЩИЕ", "GENERAL"), 9.5, .semibold, textLo), x: pad + 2, topY: 50)
@@ -7433,7 +7475,8 @@ func drawSettings(_ ctx: CGContext, size: CGSize, about: AboutState, soundsPage:
         drawSF(ctx, "speaker.wave.2", in: rectTL(cardX + 14, top + (SET_ROW_H - 16) / 2, 18, 16), textMid)
         text(attr(tr("Звуки", "Sounds"), 13, .regular, textHi), x: cardX + 42, topY: top + (SET_ROW_H - 13) / 2 - 1)
         drawSF(ctx, "chevron.right", in: rectTL(cardX + cardW - 14 - 7, top + (SET_ROW_H - 11) / 2, 7, 11), textMid, weight: .semibold)
-        text(attr(soundsSummary(), 11, .regular, textMid), x: cardX + cardW - 14 - 7 - 10, topY: top + (SET_ROW_H - 11) / 2 - 1, align: 2)
+        let summary = soundsSummary(frame: accountFrame)
+        text(attr(summary, 11, .regular, textMid), x: cardX + cardW - 14 - 7 - 10, topY: top + (SET_ROW_H - 11) / 2 - 1, align: 2)
         hits.append(Hit(id: "sounds:open", rect: rectTL(cardX, top, cardW, SET_ROW_H)))
     }
     // section 5 — about / check for updates
@@ -7900,18 +7943,20 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     }
 
     fileprivate func prepareSettingsHeight() -> CGFloat {
-        pendingSettingsFrame = captureAccountFrame(claude, codex, now: Date())
-        return settingsTotalHeight(about, aboutCap: liveSettingsLayout().aboutCap)
+        let frame = captureAccountFrame(claude, codex, now: Date())
+        pendingSettingsFrame = frame
+        let isSounds: Bool = mode == .sounds
+        if isSounds { return soundsPageHeight(frame: frame) }
+        return settingsTotalHeight(about, aboutCap: accountSettingsLayout(frame: frame).aboutCap)
     }
 
     /// Resize the panel (anchored at its top edge) to fit the current mode/state.
     func resizeToContent(settingsHeight: CGFloat? = nil) {
-        if mode != .settings { pendingSettingsFrame = nil }
+        let usesSettingsFrame: Bool = mode.usesSettingsFrame
+        if !usesSettingsFrame { pendingSettingsFrame = nil }
         var targetH: CGFloat
-        if mode == .settings {
+        if usesSettingsFrame {
             targetH = settingsHeight ?? prepareSettingsHeight()
-        } else if mode == .sounds {
-            targetH = soundsPageHeight()
         } else if mode == .whatsnew {
             notesContentH = (notesLoading || notes.isEmpty) ? 0 : notesContentHeight(notesAttributedString(notes), width: WN_CONTENT_W)
             let bodyH = (notesLoading || notes.isEmpty) ? 64 : notesContentH
@@ -7944,7 +7989,8 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let previousFrame = REMOTE_ACCOUNT_FRAME
         let frame: RemoteAccountFrame?
-        if mode == .settings {
+        let usesSettingsFrame: Bool = mode.usesSettingsFrame
+        if usesSettingsFrame {
             frame = pendingSettingsFrame ?? captureAccountFrame(claude, codex, now: Date())
         } else {
             frame = mode == .main ? captureAccountFrame(claude, codex, now: Date()) : nil
@@ -7952,7 +7998,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         pendingSettingsFrame = nil
         REMOTE_ACCOUNT_FRAME = frame
         defer { REMOTE_ACCOUNT_FRAME = previousFrame }
-        if mode == .settings || mode == .sounds {
+        if usesSettingsFrame {
             let contentHeight = mode == .settings ? settingsTotalHeight(about) : bounds.height
             let excess = scrollExcess(contentHeight)
             mainScroll = min(excess, max(0, mainScroll))
@@ -8569,14 +8615,19 @@ final class PanelController {
 
     func refreshContentLayout() {
         // Reset deadlines can change the layout between successful quota responses.
-        guard panel.isVisible, view.mode == .main || view.mode == .settings else {
+        let isMain: Bool = view.mode == .main
+        let usesSettingsFrame: Bool = view.mode.usesSettingsFrame
+        let canResize: Bool = isMain || usesSettingsFrame
+        guard panel.isVisible, canResize else {
             view.needsDisplay = true
             return
         }
-        let settingsHeight: CGFloat? = view.mode == .settings ? view.prepareSettingsHeight() : nil
+        let settingsHeight: CGFloat? = usesSettingsFrame ? view.prepareSettingsHeight() : nil
         let height = settingsHeight ?? mainPanelHeight(view.claude, view.codex)
-        let target = view.screenClampedContentHeight(height)
-        if abs(panel.frame.height - target) > 0.5 {
+        let isSounds: Bool = view.mode == .sounds
+        let target: CGFloat = isSounds ? height : view.screenClampedContentHeight(height)
+        let needsResize: Bool = abs(panel.frame.height - target) > 0.5
+        if needsResize {
             view.resizeToContent(settingsHeight: settingsHeight)
         } else {
             view.needsDisplay = true
@@ -9483,12 +9534,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GitHubSync.shared.onActivityRead = { [weak self] cache, _ in
             DispatchQueue.main.async { self?.observeRemoteAutoActivity(cache, at: Date()) }
         }
-        GitHubSync.shared.onChange = { [weak self] in
+        GitHubSync.shared.onChange = { [weak self] () -> Void in
             GitHubSync.shared.recheckKeychainRetry()
-            // Main and Settings heights both depend on sync state (orange line, status rows).
-            guard let self = self, let v = self.panelCtrl?.view else { return }
+            guard let self = self, let controller = self.panelCtrl else { return }
             if let last = self.last { self.applyTrayImage(last.0, last.1) }
-            if v.mode == .settings || v.mode == .main { v.resizeToContent() } else { v.needsDisplay = true }
+            controller.refreshContentLayout()
         }
         GitHubSync.shared.load()
         GitHubSync.shared.syncNow()
