@@ -2183,6 +2183,8 @@ private func k346GistChecks(_ check: C5Check, old: LimitData, reported: LimitDat
     check(skippedReached && defaults.bool(forKey: "rch_c5"),
           "K346-17 a newer weekly-only gist suppresses the session threshold alarm input")
 
+    k347GistVisibilityChecks(check, cache: gist(at: newerAt, session: 0), weekly: weekly, label: label)
+
     let candidate = remoteAutoCandidates(newer, localIds: ids, now: now, freshRead: true)["claude"]
     var peerActivity = RemoteAutoActivity(), poll = AutoPollState(interval: 3600)
     var baseline = weekly; baseline.asOf = old.asOf; baseline.session = 23
@@ -2485,6 +2487,213 @@ private func k346ClaudeSessions(_ check: C5Check) {
     k346PresentationChecks(check, weekly: weekly, old: old)
     k346TimerWiring(check)
     k346WeeklyPanelHeightCheck(check)
+}
+
+// 3.4.7-A: sound controls follow the visible quota cards, including gist-only accounts.
+private func k347GistVisibilityChecks(_ check: C5Check, cache: SyncRemoteCache, weekly: LimitData, label: String) {
+    let empty = LimitData(present: false)
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: C5_NOW)
+    func frame(_ local: LimitData, ids: [String: String], hidden: Set<String>) -> RemoteAccountFrame {
+        remoteAccountFrame(local: (local, empty), localIds: ids, remote: cache, hidden: hidden,
+            menu: [:], sync: sync, now: C5_NOW)
+    }
+    let gistOnly = frame(empty, ids: [:], hidden: [])
+    let gistVisible: Bool = gistOnly.visibleViews.count == 1
+    let gistRemote: Bool = gistOnly.visibleViews.first?.isLocal == false
+    let gistSession: Bool = gistOnly.visibleViews.first?.data.session == 0
+    let gistShown: Bool = soundsShowSessionControls(frame: gistOnly)
+    let ownIDs: [String: String] = ["claude": "k347-other-local-account"]
+    let mixed = frame(weekly, ids: ownIDs, hidden: [])
+    let mixedCount: Bool = mixed.visibleViews.count == 2
+    let selectedIsLocal: Bool = mixed.displayedViews.first?.isLocal == true
+    let selectedHasNoSession: Bool = mixed.displayedViews.first?.data.hasSessionWindow == false
+    let mixedShown: Bool = soundsShowSessionControls(frame: mixed)
+    let gistMatches: Bool = gistVisible && gistRemote && gistSession && gistShown
+    let menuMatches: Bool = mixedCount && selectedIsLocal && selectedHasNoSession && mixedShown
+    check(gistMatches && menuMatches, "K347-02 a gist-only session and a visible session outside the menu selection expose controls")
+
+    let hidden = frame(weekly, ids: ownIDs, hidden: [label])
+    let returned = frame(weekly, ids: ownIDs, hidden: [])
+    let allRetained: Bool = hidden.allViews.count == 2
+    let onlyWeekVisible: Bool = hidden.visibleViews.count == 1
+    let hiddenRule: Bool = !soundsShowSessionControls(frame: hidden)
+    let hiddenHeight: Bool = soundsPageHeight(frame: hidden) == 504
+    let restoredRule: Bool = soundsShowSessionControls(frame: returned)
+    let restoredHeight: Bool = soundsPageHeight(frame: returned) == 540
+    let hiddenMatches: Bool = allRetained && onlyWeekVisible && hiddenRule && hiddenHeight
+    check(hiddenMatches && restoredRule && restoredHeight,
+          "K347-03 hiding and showing the sole session account compacts and restores Sounds")
+}
+
+private func k347SoundModelChecks(_ check: C5Check) {
+    let now = C5_NOW
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    func frame(_ views: [AccountView]) -> RemoteAccountFrame {
+        RemoteAccountFrame(now: now, sync: sync, allViews: views, visibleViews: views, displayedViews: views)
+    }
+    let weekly = LimitData(weekly: 47, asOf: now)
+    let claude = k346View(weekly)
+    let codex = k346View(weekly, product: "codex")
+    let noViews = frame([])
+    let weeks = frame([claude, codex])
+    let emptyRule: Bool = !soundsShowSessionControls(frame: noViews)
+    let weekRule: Bool = !soundsShowSessionControls(frame: weeks)
+    let emptyHeight: Bool = soundsPageHeight(frame: noViews) == 504
+    let weekHeight: Bool = soundsPageHeight(frame: weeks) == 504
+    check(emptyRule && weekRule && emptyHeight && weekHeight,
+          "K347-01 empty and weekly-only visible cards have compact Sounds")
+
+    let pending = LimitData(refreshInFlight: true)
+    let pendingClaude = frame([k346View(pending)])
+    let pendingCodex = frame([k346View(pending, product: "codex")])
+    var reported = weekly
+    reported.sessionReportedWithoutUsage = true
+    reported.sessionReset = now.addingTimeInterval(7200)
+    let reportedClaude = frame([k346View(reported)])
+    let reportedCodex = frame([k346View(reported, product: "codex")])
+    let claudePlaceholder: Bool = limitShowsSessionRow(product: "claude", data: pending)
+    let codexPlaceholder: Bool = limitShowsSessionRow(product: "codex", data: pending)
+    let pendingClaudeRule: Bool = soundsShowSessionControls(frame: pendingClaude) == claudePlaceholder
+    let pendingCodexRule: Bool = soundsShowSessionControls(frame: pendingCodex) == codexPlaceholder
+    let reportedClaudeRule: Bool = soundsShowSessionControls(frame: reportedClaude)
+    let reportedCodexRule: Bool = soundsShowSessionControls(frame: reportedCodex)
+    let reportedClaudeRow: Bool = limitShowsSessionRow(product: "claude", data: reported)
+    let reportedCodexRow: Bool = limitShowsSessionRow(product: "codex", data: reported)
+    let placeholdersMatch: Bool = claudePlaceholder && !codexPlaceholder && pendingClaudeRule && pendingCodexRule
+    let reportedMatches: Bool = reportedClaudeRule && reportedCodexRule && reportedClaudeRow && reportedCodexRow
+    check(placeholdersMatch && reportedMatches,
+          "K347-04 loading Claude and reported sessions without percent follow limitShowsSessionRow")
+
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let soundKeys = ["sound5h", "sound7d", "reachedOn", "sound5hChoice", "sound7dChoice", "reachedChoice"]
+    var unmasked = saved
+    for key in soundKeys { unmasked.removeValue(forKey: key) }
+    defaults.setVolatileDomain(unmasked, forName: UserDefaults.argumentDomain)
+    let original = soundKeys.map { (key: String) -> (String, Any?) in
+        (key, defaults.object(forKey: key))
+    }
+    defer {
+        for (key, value) in original { defaults.set(value, forKey: key) }
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+    }
+    var withSession = codex
+    withSession.data.session = 0
+    let session = frame([claude, withSession])
+    // Index bits: 1 = 5-hour reset, 2 = weekly reset, 4 = reached.
+    let ruFull = ["выключены", "сброс 5 ч", "сброс недели", "сброс 5 ч и недели",
+                  "лимит", "сброс 5 ч · лимит", "сброс недели · лимит", "сброс 5 ч и недели · лимит"]
+    let enFull = ["off", "5 h reset", "week reset", "5 h & week reset",
+                  "limit reached", "5 h reset · limit reached", "week reset · limit reached", "5 h & week reset · limit reached"]
+    for language in ["ru", "en"] {
+        let full: [String] = language == "ru" ? ruFull : enFull
+        for showSession in [false, true] {
+            let scene = showSession ? session : weeks
+            for mask in 0..<8 {
+                var prefs = saved
+                prefs["lang"] = language
+                prefs["sound5h"] = (mask & 1) != 0
+                prefs["sound7d"] = (mask & 2) != 0
+                prefs["reachedOn"] = (mask & 4) != 0
+                defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+                let expectedIndex: Int = showSession ? mask : (mask & 6)
+                let expected: String = full[expectedIndex]
+                let actual: String = soundsSummary(frame: scene)
+                let matches: Bool = actual == expected
+                check(matches, "K347-09 \(language) session=\(showSession) flags=\(mask) summary: \(expected)")
+            }
+        }
+    }
+}
+
+private func k347AlarmChecks(_ check: C5Check) {
+    let defaults = UserDefaults.standard
+    guard defaults is MemorySelfTestDefaults else {
+        check(false, "K347-15 isolated alarm defaults required")
+        return
+    }
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let suffixes = ["c5", "x5", "c7", "x7", "cs_fable"]
+    var keys: [String] = []
+    for suffix in suffixes {
+        keys.append(contentsOf: ["rst_" + suffix, "use_" + suffix, "rch_" + suffix])
+    }
+    var prefs = saved
+    for key in keys { prefs.removeValue(forKey: key) }
+    prefs["sound5h"] = false
+    prefs["sound7d"] = false
+    prefs["reachedOn"] = false
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    let prior = keys.compactMap { (key: String) -> (String, Any)? in
+        guard let value = defaults.object(forKey: key) else { return nil }
+        return (key, value)
+    }
+    defer {
+        for key in keys { defaults.removeObject(forKey: key) }
+        for (key, value) in prior { defaults.set(value, forKey: key) }
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+    }
+
+    let now = C5_NOW
+    let oldReset: Double = now.timeIntervalSince1970
+    let nextReset = now.addingTimeInterval(7200)
+    let nextWeek = now.addingTimeInterval(604800)
+    let delegate = AppDelegate()
+    delegate.soundBaseline = true
+    for suffix in suffixes {
+        defaults.set(oldReset, forKey: "rst_" + suffix)
+        defaults.set(100.5, forKey: "use_" + suffix)
+        defaults.set(false, forKey: "rch_" + suffix)
+    }
+    for suffix in ["c5", "c7", "x7", "cs_fable"] {
+        defaults.set(true, forKey: "rch_" + suffix)
+    }
+    func matches(_ suffix: String, reset: Double, used: Double, reached: Bool) -> Bool {
+        let resetMatches: Bool = defaults.double(forKey: "rst_" + suffix) == reset
+        let useMatches: Bool = defaults.double(forKey: "use_" + suffix) == used
+        let reachedMatches: Bool = defaults.bool(forKey: "rch_" + suffix) == reached
+        return resetMatches && useMatches && reachedMatches
+    }
+
+    // A stale date alone is not a session. A selected weekly-only reading
+    // also suppresses an obsolete local session.
+    var claude = LimitData(weekly: 0, sessionReset: nextReset, weeklyReset: nextWeek, asOf: now)
+    claude.scoped = ScopedLimit(name: "Fable", percent: 0, reset: nextWeek, severity: nil)
+    let codex = LimitData(weekly: 0, sessionReset: nextReset, weeklyReset: nextWeek, asOf: now)
+    let views = [k346View(claude), k346View(codex, product: "codex")]
+    delegate.checkAlarms(claude, codex, views: views)
+    let claudeAbsent: Bool = matches("c5", reset: oldReset, used: 100.5, reached: true)
+    let codexAbsent: Bool = matches("x5", reset: oldReset, used: 100.5, reached: false)
+    let weekResetClaude: Bool = matches("c7", reset: nextWeek.timeIntervalSince1970, used: 0, reached: false)
+    let weekResetCodex: Bool = matches("x7", reset: nextWeek.timeIntervalSince1970, used: 0, reached: false)
+    let modelReset: Bool = matches("cs_fable", reset: nextWeek.timeIntervalSince1970, used: 0, reached: false)
+
+    defaults.set(false, forKey: "rch_c5")
+    claude.session = 100
+    claude.weekly = 100
+    claude.scoped?.percent = 100
+    var localCodex = codex
+    localCodex.session = 100
+    localCodex.weekly = 100
+    delegate.checkAlarms(claude, localCodex, views: views)
+    let claudeSuppressed: Bool = matches("c5", reset: oldReset, used: 100.5, reached: false)
+    let codexSuppressed: Bool = matches("x5", reset: oldReset, used: 100.5, reached: false)
+    check(claudeAbsent && codexAbsent && claudeSuppressed && codexSuppressed,
+          "K347-15 absent selected sessions preserve both products' rst/use/rch baselines")
+
+    let weekReachedClaude: Bool = matches("c7", reset: nextWeek.timeIntervalSince1970, used: 100, reached: true)
+    let weekReachedCodex: Bool = matches("x7", reset: nextWeek.timeIntervalSince1970, used: 100, reached: true)
+    let modelReached: Bool = matches("cs_fable", reset: nextWeek.timeIntervalSince1970, used: 100, reached: true)
+    let resetsMatch: Bool = weekResetClaude && weekResetCodex && modelReset
+    let reachesMatch: Bool = weekReachedClaude && weekReachedCodex && modelReached
+    check(resetsMatch && reachesMatch, "K347-16 weekly and Fable rollovers and threshold crossings retain their alarm baselines")
+
+    // Positive control for both session alarm inputs, with playback still disabled.
+    let restoredViews = [k346View(claude), k346View(localCodex, product: "codex")]
+    delegate.checkAlarms(claude, localCodex, views: restoredViews)
+    let claudeRestored: Bool = matches("c5", reset: nextReset.timeIntervalSince1970, used: 100, reached: true)
+    let codexRestored: Bool = matches("x5", reset: nextReset.timeIntervalSince1970, used: 100, reached: true)
+    check(claudeRestored && codexRestored, "K347-18 session alarm baselines advance again when the windows return")
 }
 
 private func k346PublishedMachineDisappears(file: String, machineID: String, now: Date) -> Bool {
@@ -2938,6 +3147,7 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String
     c5C521(check); c5C522(check); c5C523(check)
     k345Pricing(check); k345AdvancedModels(check)
     k346ClaudeSessions(check)
+    k347SoundModelChecks(check); k347AlarmChecks(check)
     k346MachineAgeChecks(check); k346OwnWriterRetention(check)
     k346StartupCacheChecks(check)
     k346SettingsHeightCheck(check)

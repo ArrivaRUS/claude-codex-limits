@@ -1351,6 +1351,546 @@ private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check:
     render("k346-claude-without-session-codex-with-session-simple-ru.png", language: "ru", advanced: false, views: [claudeWeekOnly, codex])
 }
 
+// Independent 3.4.6 hit geometry, expressed in top-origin coordinates.
+private func k347ExpectedHits(showSession: Bool, height: CGFloat) -> [Hit] {
+    let x: CGFloat = 16
+    let width: CGFloat = PANEL_W - 32
+    let right: CGFloat = x + width
+    let firstTop: CGFloat = 50 + SET_CAP_H
+    let toggleRows: CGFloat = showSession ? 2 : 1
+    let togglesHeight: CGFloat = toggleRows * SET_ROW_H
+    let resetTop: CGFloat = firstTop + togglesHeight + SET_GAP + SET_CAP_H
+    let resetIDs = ["rise", "drop", "celebrate", "coin", "victory", "chime", "hop"]
+    let reachedIDs = ["outage", "sunset", "fadeout"]
+    let resetHeight: CGFloat = CGFloat(resetIDs.count) * SET_SOUND_ROW_H
+    let reachedTop: CGFloat = resetTop + resetHeight + SET_GAP + SET_CAP_H
+    func rect(_ left: CGFloat, _ top: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+        CGRect(x: left, y: height - top - h, width: w, height: h)
+    }
+    var result = [Hit(id: "backsettings", rect: rect(12, 12, 28, 28))]
+    if showSession {
+        result.append(Hit(id: "toggle:sound5h", rect: rect(x, firstTop, width, SET_ROW_H)))
+    }
+    let weekTop: CGFloat = showSession ? firstTop + SET_ROW_H : firstTop
+    result.append(Hit(id: "toggle:sound7d", rect: rect(x, weekTop, width, SET_ROW_H)))
+    let playCX: CGFloat = right - (showSession ? 86 : 52)
+    let weekCX: CGFloat = right - 22
+    for (index, id) in resetIDs.enumerated() {
+        let top: CGFloat = resetTop + CGFloat(index) * SET_SOUND_ROW_H
+        let center: CGFloat = top + SET_SOUND_ROW_H / 2
+        result.append(Hit(id: "preview:" + id, rect: rect(x, top, playCX + 8 - x, SET_SOUND_ROW_H)))
+        if showSession {
+            result.append(Hit(id: "set5:" + id, rect: rect(right - 54 - 13, center - 13, 26, 26)))
+        }
+        result.append(Hit(id: "set7:" + id, rect: rect(weekCX - 13, center - 13, 26, 26)))
+    }
+    result.append(Hit(id: "toggle:reachedOn", rect: rect(x, reachedTop, width, SET_ROW_H)))
+    for (index, id) in reachedIDs.enumerated() {
+        let top: CGFloat = reachedTop + SET_ROW_H + CGFloat(index) * SET_SOUND_ROW_H
+        let center: CGFloat = top + SET_SOUND_ROW_H / 2
+        result.append(Hit(id: "preview:" + id, rect: rect(x, top, right - 52 + 8 - x, SET_SOUND_ROW_H)))
+        result.append(Hit(id: "setR:" + id, rect: rect(weekCX - 13, center - 13, 26, 26)))
+    }
+    return result
+}
+
+private func k347HitsMatch(_ actual: [Hit], _ expected: [Hit]) -> Bool {
+    guard actual.count == expected.count else { return false }
+    return zip(actual, expected).allSatisfy { (pair: (Hit, Hit)) -> Bool in
+        let sameID: Bool = pair.0.id == pair.1.id
+        let sameRect: Bool = pair.0.rect == pair.1.rect
+        return sameID && sameRect
+    }
+}
+
+private func k347SoundFrame(showSession: Bool) -> RemoteAccountFrame {
+    var claude = c3PreviewView()
+    claude.isLocal = true
+    claude.data.source = nil
+    claude.data.session = showSession ? 23 : nil
+    claude.data.sessionReset = showSession ? C3_PREVIEW_NOW.addingTimeInterval(7200) : nil
+    var codex = c3PreviewView(product: "codex", identity: 2)
+    codex.isLocal = true
+    codex.data.source = nil
+    codex.data.session = nil
+    codex.data.sessionReset = nil
+    let views = [claude, codex]
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: C3_PREVIEW_NOW)
+    var frame = RemoteAccountFrame(now: C3_PREVIEW_NOW, sync: sync,
+        allViews: views, visibleViews: views, displayedViews: views)
+    frame.subscriptions = historySubscriptions(views: views, index: historyPreviewIndex(views),
+        now: C3_PREVIEW_NOW, language: appLang())
+    return frame
+}
+
+private struct K347SoundRender {
+    let height: CGFloat
+    let hits: [Hit]
+    let image: CGImage?
+}
+
+private func k347RenderSounds(frame: RemoteAccountFrame, soundsPage: Bool = true) -> K347SoundRender {
+    withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> K347SoundRender in
+        let about = AboutState()
+        let height: CGFloat = soundsPage ? soundsPageHeight() : settingsTotalHeight(about)
+        guard height.isFinite, height > 0,
+              let ctx = bitmapContext(Int(PANEL_W * 2), Int(ceil(height * 2))) else {
+            return K347SoundRender(height: height, hits: [], image: nil)
+        }
+        ctx.scaleBy(x: 2, y: 2)
+        let size = CGSize(width: PANEL_W, height: height)
+        let hits = drawSettings(ctx, size: size, about: about, soundsPage: soundsPage)
+        return K347SoundRender(height: height, hits: hits, image: ctx.makeImage())
+    }
+}
+
+private func k347SoundPageChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K347 Sounds layout")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    var prefs = saved
+    prefs.removeValue(forKey: "sound5h")
+    prefs.removeValue(forKey: "sound5hChoice")
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    let oldSound = defaults.object(forKey: "sound5h")
+    let oldChoice = defaults.object(forKey: "sound5hChoice")
+    defer {
+        defaults.set(oldSound, forKey: "sound5h")
+        defaults.set(oldChoice, forKey: "sound5hChoice")
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+    }
+    // Store the two preferences outside the argument domain so a product write
+    // during hiding cannot be masked by an override.
+    defaults.set(true, forKey: "sound5h")
+    defaults.set("drop", forKey: "sound5hChoice")
+    func preserved() -> Bool {
+        let enabled: Bool = defaults.bool(forKey: "sound5h")
+        let choice: Bool = defaults.string(forKey: "sound5hChoice") == "drop"
+        return enabled && choice
+    }
+    let fullFrame = k347SoundFrame(showSession: true)
+    // Hide the only account with a session, leaving that account in allViews.
+    let compactFrame = RemoteAccountFrame(now: fullFrame.now, sync: fullFrame.sync,
+        allViews: fullFrame.allViews, visibleViews: [fullFrame.allViews[1]], displayedViews: [fullFrame.allViews[1]])
+    let full = k347RenderSounds(frame: fullFrame)
+    _ = soundsSummary(frame: fullFrame)
+    let savedFull: Bool = preserved()
+    let compact = k347RenderSounds(frame: compactFrame)
+    _ = soundsSummary(frame: compactFrame)
+    let savedCompact: Bool = preserved()
+    let returned = k347RenderSounds(frame: fullFrame)
+    _ = soundsSummary(frame: fullFrame)
+    let savedReturned: Bool = preserved()
+
+    let compactExpected = k347ExpectedHits(showSession: false, height: 504)
+    let fullExpected = k347ExpectedHits(showSession: true, height: 540)
+    let compactHeight: Bool = compact.height == 504
+    let compactCount: Bool = compact.hits.count == 23
+    let compactImage: Bool = compact.image?.height == 1008
+    let resetToggles = compact.hits.filter { (hit: Hit) -> Bool in
+        let isSession: Bool = hit.id == "toggle:sound5h"
+        let isWeek: Bool = hit.id == "toggle:sound7d"
+        return isSession || isWeek
+    }
+    let hasSessionHits: Bool = compact.hits.contains { (hit: Hit) -> Bool in
+        let isToggle: Bool = hit.id == "toggle:sound5h"
+        let isDot: Bool = hit.id.hasPrefix("set5:")
+        return isToggle || isDot
+    }
+    let noSessionHits: Bool = !hasSessionHits
+    let toggleID: Bool = resetToggles.first?.id == "toggle:sound7d"
+    let toggleRect: Bool = resetToggles.first?.rect == compactExpected[1].rect
+    let firstCard: Bool = resetToggles.count == 1 && toggleID && toggleRect
+    let compactLayout: Bool = compactHeight && compactCount && compactImage && firstCard && noSessionHits
+    check(compactLayout, "K347-05 compact Sounds is 504pt with one 36pt reset toggle and 23 hits")
+
+    // The reset rows are every preview/set7 pair following back and week toggle.
+    let compactReset = Array(compact.hits.dropFirst(2).prefix(14))
+    let expectedReset = Array(compactExpected.dropFirst(2).prefix(14))
+    let compactColumns: Bool = k347HitsMatch(compactReset, expectedReset)
+    check(compactColumns, "K347-06 compact previews end at play center + 8; weekly dots and all reset rows retain their geometry")
+
+    let fullHeight: Bool = full.height == 540
+    let fullImage: Bool = full.image?.height == 1080
+    let fullCount: Bool = full.hits.count == 31
+    let fullGeometry: Bool = k347HitsMatch(full.hits, fullExpected)
+    check(fullHeight && fullImage && fullCount && fullGeometry,
+          "K347-07 full Sounds has 540pt, 31 hits and every 3.4.6 hit rectangle")
+
+    let compactReached = Array(compact.hits.suffix(7))
+    let fullReached = Array(full.hits.suffix(7))
+    let expectedReached = Array(compactExpected.suffix(7))
+    let reachedGeometry: Bool = k347HitsMatch(compactReached, expectedReached)
+    // Both pages differ by 36pt; equal bottom-origin hits imply equal dimensions
+    // and a 36pt upward shift in top-origin coordinates for the entire last card.
+    let reachedShift: Bool = k347HitsMatch(compactReached, fullReached)
+    let pageShift: Bool = full.height - compact.height == 36
+    check(reachedGeometry && reachedShift && pageShift,
+          "K347-08 reached card and its hits move up 36pt with unchanged dimensions")
+
+    let returnedHeight: Bool = returned.height == 540
+    let returnedGeometry: Bool = k347HitsMatch(returned.hits, fullExpected)
+    let preferencesPreserved: Bool = savedFull && savedCompact && savedReturned
+    check(preferencesPreserved && compactLayout && returnedHeight && returnedGeometry,
+          "K347-10 show-hide-show preserves stored sound5h and sound5hChoice")
+    let fullLayout: Bool = fullHeight && fullImage && fullCount && fullGeometry
+    let reachedLayout: Bool = reachedGeometry && reachedShift && pageShift
+    let restoredLayout: Bool = returnedHeight && returnedGeometry && preferencesPreserved
+    let firstThree: Bool = compactLayout && compactColumns && fullLayout
+    let allLayouts: Bool = firstThree && reachedLayout && restoredLayout
+    if !allLayouts {
+        print("DIAG K347-05 height=\(compact.height) count=\(compact.hits.count) image=\(compactImage) firstCard=\(firstCard) noSessionHits=\(noSessionHits)")
+        print("DIAG K347-06 compactColumns=\(compactColumns) actual=\(compactReset)")
+        print("DIAG K347-07 height=\(full.height) count=\(full.hits.count) geometry=\(fullGeometry) image=\(fullImage)")
+        print("DIAG K347-08 geometry=\(reachedGeometry) shift=\(reachedShift) pageShift=\(pageShift)")
+        print("DIAG K347-10 full=\(savedFull) hidden=\(savedCompact) returned=\(savedReturned) returnedHeight=\(returnedHeight) geometry=\(returnedGeometry)")
+    }
+}
+
+// Launch installs the real onChange but also loads user state and starts polling.
+// As in K346-36, inspect the actual wiring and exercise its destination below.
+private func k347ProductSource() -> String? {
+    guard let fixtures = remoteLimitsFixturesDir() else { return nil }
+    return try? String(contentsOfFile: fixtures + "/../../Sources/LimitsMonitor.swift", encoding: .utf8)
+}
+
+private func k347SyncWiringMatches() -> Bool {
+    guard let source = k347ProductSource(),
+          let start = source.range(of: "GitHubSync.shared.onChange ="),
+          let end = source.range(of: "GitHubSync.shared.load()", range: start.upperBound..<source.endIndex) else {
+        return false
+    }
+    let callback = String(source[start.upperBound..<end.lowerBound])
+    let refresh = #"(?m)^\h*controller\.refreshContentLayout\(\)\h*$"#
+    let controller = #"(?m)^\h*guard let self = self, let controller = self\.panelCtrl else \{ return \}\h*$"#
+    let callsRefresh: Bool = callback.range(of: refresh, options: .regularExpression) != nil
+    let obtainsController: Bool = callback.range(of: controller, options: .regularExpression) != nil
+    return callsRefresh && obtainsController
+}
+
+private func k347DrawWiringCheck(_ check: (Bool, String) -> Void) {
+    // These primitives do not generate hits. Check their guards/positions at the
+    // draw site as well as the independently measured hit geometry and PNGs.
+    guard let source = k347ProductSource(),
+          let start = source.range(of: "func drawSettings("),
+          let end = source.range(of: "let settings = accountSettingsLayout(frame: accountFrame)",
+              range: start.upperBound..<source.endIndex) else {
+        check(false, "K347-17 Sounds renderer source unavailable")
+        print("DIAG K347-17 sourceRange=false")
+        return
+    }
+    let page = String(source[start.upperBound..<end.lowerBound])
+    func contains(_ pattern: String) -> Bool {
+        page.range(of: pattern, options: .regularExpression) != nil
+    }
+    let toggleGuard: Bool = contains(#"if showSession\s*\{\s*toggleRow\(c1top, "clock", tr\("5-часовой лимит \(сессия\)", "5-hour limit \(session\)"\), "sound5h"\)\s*hdiv\(cardX \+ 42, cardX \+ cardW, weekTop\)\s*\}"#)
+    let headingGuard: Bool = contains(#"if showSession\s*\{\s*text\(attr\(tr\("5ч", "5h"\)[^\n]*\n\s*text\(attr\(tr\("нед", "wk"\)[^\n]*\n\s*\}"#)
+    let dotGuard: Bool = contains(#"if showSession\s*\{\s*let selected5: Bool = s\.id == cur5\s*dot\(dot5cx, cTop, selected5\)\s*hits\.append\(Hit\(id: "set5:[^\n]*\n\s*\}"#)
+    let cardFill: Bool = page.contains("roundFill(rectTL(cardX, c1top, cardW, c1H)")
+    let cardStroke: Bool = page.contains("roundStroke(rectTL(cardX, c1top, cardW, c1H)")
+    let playDraw: Bool = page.contains(#"drawSF(ctx, "play.fill", in: CGRect(x: playcx - 6, y: H - cTop - 6, width: 12, height: 12)"#)
+    let weekDraw: Bool = page.contains("dot(dot7cx, cTop, s.id == cur7)")
+    let reachedFill: Bool = page.contains("roundFill(rectTL(cardX, c3top, cardW, c3H)")
+    let reachedStroke: Bool = page.contains("roundStroke(rectTL(cardX, c3top, cardW, c3H)")
+    let reachedHeight: Bool = page.contains("c3H = layout.reachedHeight")
+    let summaryFrame: Bool = source.contains("let summary = soundsSummary(frame: accountFrame)")
+    let summaryDraw: Bool = source.contains("text(attr(summary, 11, .regular, textMid)")
+    let guardsMatch: Bool = toggleGuard && headingGuard && dotGuard
+    let firstCardMatch: Bool = cardFill && cardStroke
+    let resetDrawMatch: Bool = playDraw && weekDraw
+    let reachedDrawMatch: Bool = reachedFill && reachedStroke && reachedHeight
+    let summaryMatch: Bool = summaryFrame && summaryDraw
+    let layoutMatch: Bool = firstCardMatch && resetDrawMatch && reachedDrawMatch
+    let matches: Bool = guardsMatch && layoutMatch && summaryMatch
+    if !matches {
+        print("DIAG K347-17 toggle=\(toggleGuard) headings=\(headingGuard) dot=\(dotGuard) firstCard=\(firstCardMatch) play=\(playDraw) week=\(weekDraw) reached=\(reachedDrawMatch) summary=\(summaryMatch)")
+    }
+    check(matches, "K347-17 session divider/headings/dots are guarded, drawing follows hit geometry and Settings draws its frame summary")
+}
+
+private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K347 open Sounds layout")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    defer {
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    var prefs = saved
+    prefs["advanced"] = false
+    prefs["monitor_claude"] = true
+    prefs["monitor_codex"] = true
+    prefs["hiddenAccounts"] = [String]()
+    prefs["menuAccount"] = [String: String]()
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    let now = Date()
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: now)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = nil
+    let controller = PanelController()
+    let view = controller.view, window = controller.panel
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+    // Same fixed visible work area and window-specific constraint as K346-49/52.
+    guard let physicalScreen = NSScreen.main, let screenClass = object_getClass(physicalScreen) else {
+        check(false, "K347-11 no screen for open Sounds")
+        print("DIAG K347-11 screen=false")
+        return
+    }
+    let visible = CGRect(origin: physicalScreen.visibleFrame.origin, size: CGSize(width: 1200, height: 897))
+    let visibleSelector = NSSelectorFromString("visibleFrame")
+    let constrainSelector = NSSelectorFromString("constrainFrameRect:toScreen:")
+    guard let visibleMethod = class_getInstanceMethod(screenClass, visibleSelector),
+          let constrainMethod = class_getInstanceMethod(LimitsPanelWindow.self, constrainSelector) else {
+        check(false, "K347-11 fixed screen fixture unavailable")
+        print("DIAG K347-11 screenMethods=false")
+        return
+    }
+    typealias ConstrainFrame = @convention(c) (NSWindow, Selector, CGRect, NSScreen?) -> CGRect
+    let originalConstrain = unsafeBitCast(method_getImplementation(constrainMethod), to: ConstrainFrame.self)
+    let limitFrame: @convention(block) (NSScreen) -> CGRect = { (_: NSScreen) -> CGRect in visible }
+    let constrain: @convention(block) (NSWindow, CGRect, NSScreen?) -> CGRect = {
+        (candidate: NSWindow, frame: CGRect, screen: NSScreen?) -> CGRect in
+        if candidate === window { return frame }
+        return originalConstrain(candidate, constrainSelector, frame, screen)
+    }
+    let visibleIMP = imp_implementationWithBlock(limitFrame)
+    let constrainIMP = imp_implementationWithBlock(constrain)
+    let savedVisible = method_setImplementation(visibleMethod, visibleIMP)
+    let savedConstrain = method_setImplementation(constrainMethod, constrainIMP)
+    defer {
+        method_setImplementation(constrainMethod, savedConstrain)
+        method_setImplementation(visibleMethod, savedVisible)
+        _ = imp_removeBlock(constrainIMP)
+        _ = imp_removeBlock(visibleIMP)
+    }
+
+    let weekly = LimitData(weekly: 47, asOf: now)
+    let session = LimitData(session: 23, weekly: 47, asOf: now)
+    view.claude = session
+    view.codex = weekly
+    view.setMode(.sounds)
+    var start = window.frame
+    start.origin = CGPoint(x: visible.minX + 20, y: visible.minY + 100)
+    window.setFrame(start, display: false)
+    window.orderFrontRegardless()
+    let visibleOK: Bool = window.isVisible
+    let screenOK: Bool = window.screen?.visibleFrame == visible
+    guard visibleOK, screenOK else {
+        check(false, "K347-11 open Sounds did not see the fixed screen")
+        print("DIAG K347-11 visible=\(visibleOK) screen=\(screenOK)")
+        return
+    }
+    func heightMatches(_ height: CGFloat) -> Bool {
+        abs(window.frame.height - height) <= 0.01
+    }
+    func drawFixture() -> Bool {
+        let bounds = view.bounds
+        guard let ctx = bitmapContext(Int(ceil(bounds.width)), Int(ceil(bounds.height))) else { return false }
+        let previous = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        defer { NSGraphicsContext.current = previous }
+        view.draw(bounds)
+        return ctx.makeImage() != nil
+    }
+    func hitsMatch(_ showSession: Bool, height: CGFloat) -> Bool {
+        k347HitsMatch(view.hits, k347ExpectedHits(showSession: showSession, height: height))
+    }
+    func keepsFractionalFrame(_ checkID: String) -> Bool {
+        var positioned = window.frame
+        positioned.size.height = 504.5
+        positioned.origin.y = visible.minY + 4
+        window.setFrame(positioned, display: false)
+        let before = window.frame
+        let withinTolerance: Bool = abs(before.height - 504) <= 0.5
+        let fractionalAccepted: Bool = abs(before.height - positioned.height) <= 0.01
+        let positionedLow: Bool = abs(before.minY - positioned.minY) <= 0.5
+        controller.refreshContentLayout()
+        let stable: Bool = window.frame == before
+        let matches: Bool = withinTolerance && fractionalAccepted && positionedLow && stable
+        if !matches {
+            print("DIAG \(checkID) within=\(withinTolerance) fractional=\(fractionalAccepted) positioned=\(positionedLow) stable=\(stable) before=\(before) after=\(window.frame)")
+        }
+        return matches
+    }
+    let full: Bool = heightMatches(540)
+    controller.update(claude: weekly, codex: weekly, interval: 1800, updated: now)
+    let shrunk: Bool = heightMatches(504)
+    controller.update(claude: session, codex: weekly, interval: 1800, updated: now)
+    let grew: Bool = heightMatches(540)
+
+    // A visibility change, including a foreign account, uses the same refresh path.
+    let remote = c3PreviewView()
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
+    controller.refreshContentLayout()
+    let remoteFull: Bool = heightMatches(540)
+    var remoteWeek = remote
+    remoteWeek.data.session = nil
+    remoteWeek.data.sessionReset = nil
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [remoteWeek]
+    controller.refreshContentLayout()
+    let syncShrunk: Bool = heightMatches(504)
+    let syncStable: Bool = keepsFractionalFrame("K347-12")
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
+    controller.refreshContentLayout()
+    let syncGrew: Bool = heightMatches(540)
+    let wiring: Bool = k347SyncWiringMatches()
+    let syncResizes: Bool = remoteFull && syncShrunk && syncGrew && syncStable && wiring
+    if !syncResizes {
+        print("DIAG K347-12 remoteFull=\(remoteFull) shrunk=\(syncShrunk) grew=\(syncGrew) stable=\(syncStable) wiring=\(wiring)")
+    }
+    check(syncResizes, "K347-12 sync onChange calls the controller; remote quota changes compact and restore open Sounds")
+    prefs["hiddenAccounts"] = [remote.label!]
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    controller.refreshContentLayout()
+    let remoteHidden: Bool = heightMatches(504)
+    prefs["hiddenAccounts"] = [String]()
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    controller.refreshContentLayout()
+    let remoteReturned: Bool = heightMatches(540)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = nil
+    view.claude = weekly
+    controller.refreshContentLayout()
+    let toleranceOK: Bool = keepsFractionalFrame("K347-11")
+    let dataResizes: Bool = full && shrunk && grew
+    let visibilityResizes: Bool = remoteFull && remoteHidden && remoteReturned
+    let resizes: Bool = dataResizes && visibilityResizes && toleranceOK
+    if !resizes {
+        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) returned=\(remoteReturned) tolerance=\(toleranceOK)")
+    }
+    check(resizes, "K347-11 open Sounds follows quota and visibility changes and preserves size within 0.5pt")
+
+    // Stable-height refresh prepares the account frame without resizing/drawing.
+    // Change data before the explicit draw, then measure and draw the new frame.
+    view.claude = session
+    controller.refreshContentLayout()
+    controller.refreshContentLayout()
+    let measuredFull: Bool = heightMatches(540)
+    view.claude = weekly
+    let drewFull: Bool = drawFixture()
+    let fullHits: Bool = hitsMatch(true, height: 540)
+    let fullDrawHeight: Bool = heightMatches(540)
+    // The measured snapshot is consumed, not held across unrelated draws.
+    // Before resizing, the next draw uses the new compact layout in the old bounds.
+    let drewAgain: Bool = drawFixture()
+    let consumedFrame: Bool = hitsMatch(false, height: 540)
+    let againHeight: Bool = heightMatches(540)
+    controller.refreshContentLayout()
+    let measuredCompact: Bool = heightMatches(504)
+    controller.refreshContentLayout()
+    view.claude = session
+    let drewCompact: Bool = drawFixture()
+    let compactHits: Bool = hitsMatch(false, height: 504)
+    let compactDrawHeight: Bool = heightMatches(504)
+    controller.refreshContentLayout()
+    let measuredNew: Bool = heightMatches(540)
+    let drewNew: Bool = drawFixture()
+    let newHits: Bool = hitsMatch(true, height: 540)
+    let newDrawHeight: Bool = heightMatches(540)
+    let fullPass: Bool = measuredFull && drewFull && fullHits && fullDrawHeight
+    let consumedPass: Bool = drewAgain && consumedFrame && againHeight
+    let compactPass: Bool = measuredCompact && drewCompact && compactHits && compactDrawHeight
+    let newPass: Bool = measuredNew && drewNew && newHits && newDrawHeight
+    let framesMatch: Bool = fullPass && consumedPass && compactPass && newPass
+    if !framesMatch {
+        print("DIAG K347-14 measuredFull=\(measuredFull) drewFull=\(drewFull) fullHits=\(fullHits) fullDrawHeight=\(fullDrawHeight) drewAgain=\(drewAgain) consumedFrame=\(consumedFrame) againHeight=\(againHeight) measuredCompact=\(measuredCompact) drewCompact=\(drewCompact) compactHits=\(compactHits) compactDrawHeight=\(compactDrawHeight) measuredNew=\(measuredNew) drewNew=\(drewNew) newHits=\(newHits) newDrawHeight=\(newDrawHeight)")
+    }
+    check(framesMatch, "K347-14 each measured Sounds frame is drawn once before accepting new quota data")
+
+    let modes: [PanelMode] = [.whatsnew, .claudeFix,
+        .remoteSignIn(remoteSignInStrings(product: "claude", machine: "fixture", status: "expired", expiredReason: nil))]
+    var modesStable: Bool = true
+    for mode in modes {
+        view.setMode(mode)
+        var positioned = window.frame
+        positioned.origin.y = visible.minY + 4
+        window.setFrame(positioned, display: false)
+        let modeFrame = window.frame
+        let positionOK: Bool = abs(modeFrame.minY - positioned.minY) <= 0.5
+        controller.update(claude: weekly, codex: weekly, interval: 1800, updated: now)
+        let afterLoss: Bool = window.frame == modeFrame
+        controller.update(claude: session, codex: weekly, interval: 1800, updated: now)
+        let afterReturn: Bool = window.frame == modeFrame
+        let sameMode: Bool = view.mode == mode
+        let modeOK: Bool = positionOK && afterLoss && afterReturn && sameMode
+        if !modeOK {
+            print("DIAG K347-13 mode=\(mode) positioned=\(positionOK) afterLoss=\(afterLoss) afterReturn=\(afterReturn) sameMode=\(sameMode) before=\(modeFrame) after=\(window.frame)")
+        }
+        modesStable = modesStable && modeOK
+    }
+    check(modesStable, "K347-13 quota refresh leaves What's New, Claude Fix and remote sign-in frames alone")
+}
+
+private func renderK347SoundsPreviews(previewDir: URL, check: (Bool, String) -> Void) {
+    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k347-previews", isDirectory: true)
+    let directoryReady: Bool = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW
+    let soundKeys = ["sound5h", "sound7d", "reachedOn", "sound5hChoice", "sound7dChoice", "reachedChoice"]
+    var base = saved
+    for key in soundKeys { base.removeValue(forKey: key) }
+    defaults.setVolatileDomain(base, forName: UserDefaults.argumentDomain)
+    let priorSounds = soundKeys.map { (key: String) -> (String, Any?) in
+        (key, defaults.object(forKey: key))
+    }
+    defer {
+        for (key, value) in priorSounds { defaults.set(value, forKey: key) }
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+    }
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: C3_PREVIEW_NOW)
+    func render(_ name: String, language: String, showSession: Bool, soundsPage: Bool) {
+        AppKitSelfTestWatchdog.shared.begin("K347 " + name)
+        var prefs = saved
+        prefs["lang"] = language
+        prefs["advanced"] = false
+        prefs["monitor_claude"] = true
+        prefs["monitor_codex"] = true
+        prefs["hiddenAccounts"] = [String]()
+        prefs["menuAccount"] = [String: String]()
+        prefs["sound5h"] = true
+        prefs["sound7d"] = true
+        prefs["reachedOn"] = true
+        prefs["sound5hChoice"] = "drop"
+        prefs["sound7dChoice"] = "celebrate"
+        prefs["reachedChoice"] = "outage"
+        defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+        let frame = k347SoundFrame(showSession: showSession)
+        let result = k347RenderSounds(frame: frame, soundsPage: soundsPage)
+        let expectedHeight: CGFloat = showSession ? 540 : 504
+        let openHit: Bool = result.hits.contains { (hit: Hit) -> Bool in hit.id == "sounds:open" }
+        let summaryRU: String = showSession ? "сброс 5 ч и недели · лимит" : "сброс недели · лимит"
+        let summaryEN: String = showSession ? "5 h & week reset · limit reached" : "week reset · limit reached"
+        let expectedSummary: String = language == "ru" ? summaryRU : summaryEN
+        let summaryOK: Bool = soundsSummary(frame: frame) == expectedSummary
+        let pageHeightOK: Bool = result.height == expectedHeight
+        let hitGeometryOK: Bool = k347HitsMatch(result.hits, k347ExpectedHits(showSession: showSession, height: expectedHeight))
+        let pageOK: Bool = pageHeightOK && hitGeometryOK && summaryOK
+        let settingsOK: Bool = openHit && summaryOK
+        let layoutOK: Bool = soundsPage ? pageOK : settingsOK
+        guard directoryReady, layoutOK, let image = result.image,
+              image.width == Int(PANEL_W * 2), image.height == Int(ceil(result.height * 2)),
+              let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,
+                  "public.png" as CFString, 1, nil) else {
+            print("DIAG K347-PNG \(name) directory=\(directoryReady) layout=\(layoutOK) height=\(result.height) hits=\(result.hits.count) summary=\(summaryOK)")
+            check(false, "K347-PNG " + name)
+            return
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        let ok: Bool = CGImageDestinationFinalize(destination)
+        if !ok { print("DIAG K347-PNG \(name) finalize=false") }
+        check(ok, "K347-PNG " + name)
+    }
+    for language in ["ru", "en"] {
+        render("k347-sounds-without-session-\(language).png", language: language, showSession: false, soundsPage: true)
+        render("k347-sounds-with-session-\(language).png", language: language, showSession: true, soundsPage: true)
+    }
+    render("k347-settings-without-session-ru.png", language: "ru", showSession: false, soundsPage: false)
+    render("k347-settings-with-session-ru.png", language: "ru", showSession: true, soundsPage: false)
+}
+
 private func renderK345AdvancedPreviews(directory: URL, check: (Bool, String) -> Void) {
     let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
     let defaults = UserDefaults.standard
@@ -1878,6 +2418,10 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
     renderK346QuotaPreviews(previewDir: previewDir, k345Directory: k345Directory, check: check)
     k346OpenPanelChecks(check)
     k346OpenSettingsChecks(check)
+    k347SoundPageChecks(check)
+    k347DrawWiringCheck(check)
+    k347OpenSoundsChecks(check)
+    renderK347SoundsPreviews(previewDir: previewDir, check: check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }
