@@ -9,7 +9,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `2ff6e9b2d13d961015c1611035070121178b37927ad7f5a8b76324736ca0d263`
 
 <!--EN-->
 **Claude now also shows saved limit resets: a ⟳ count in the card header in Simple view and a “Resets in reserve” row in Advanced view, while the model percentage stays below the ring.** The count is for the Claude account signed in on this Mac and appears only when the server reports it. The app displays the reserve; use a reset at claude.ai → Settings → Usage. When none of your accounts has a 5-hour window, Sounds keeps one reset-sound selection column for the weekly limit, and the Settings summary omits 5 hours. When the window returns, the settings reappear with your previous sound choice. The bottom line of History & money now adds up the active-day amounts at API prices: “Claude ≈ $350 + Codex ≈ $190 = $540”; with one subscription, the line stays the same.
@@ -20,4 +20,4 @@ DMG SHA-256: `<SHA>`
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `2ff6e9b2d13d961015c1611035070121178b37927ad7f5a8b76324736ca0d263`
