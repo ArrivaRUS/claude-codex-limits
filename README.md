@@ -70,7 +70,7 @@ Separately from the dots, a card says when its source machine has not reported f
 - **Accounts.** Settings → **Accounts** lists every account; you can hide a card on this Mac or edit its label with the pencil. The editor starts with the current label selected. Labels allow up to **32 Unicode scalars**, without `@`, `/` or `\` (including their fullwidth forms); line breaks and control characters are removed. Enter saves, Esc cancels; an empty label or **Reset** restores the default. Labels sync between machines, with the latest edit winning.
 - **Auto.** Fresh successful readings of the same account from another machine can restore the 15-minute interval when comparable usage grows by at least 1 percentage point per 15 minutes. This does not bypass coordination or a server retry deadline.
 
-On Macs running 3.4.6, a machine that has sent no data through GitHub sync for more than 14 days disappears from Other computers in Settings, cards, the menu bar, history and money; it returns after its next upload is received. A running app sends a heartbeat every 10 minutes, keeping an active machine visible; each machine still keeps 45 days of its own usage.
+On Macs running 3.4.6 and later, a machine that has sent no data through GitHub sync for more than 14 days disappears from Other computers in Settings, cards, the menu bar, history and money; it returns after its next upload is received. A running app sends a heartbeat every 10 minutes, keeping an active machine visible; each machine still keeps 45 days of its own usage.
 
 ### History & money (Advanced)
 
@@ -185,7 +185,7 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.6 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.7 and **Linux 0.5.2**.
 
 - **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages, or weekly only when the account has no 5-hour window.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
@@ -194,7 +194,7 @@ Refresh and interval instructions cover macOS 3.4.6 and **Linux 0.5.2**.
 - **Advanced view** — a second panel layout for people who want to *manage* their limits, not just glance at them. Every window gets a pace line: where a linear plan says you should be by now, how many points you're ahead of it, your average burn rate, and a plain verdict — “Lasts until reset (forecast 53%)” or “Runs out at 09:37, 2 h 13 min before reset”. Below: 7 days of consumption as bars stacked by model, a 35‑day calendar heatmap, and money — what a day costs you out of the subscription versus what the same tokens would cost at API prices. Separately for Claude Code and Codex. Settings → *Panel view*.
 - **Several computers, one window** — sign in with GitHub in Settings and every computer running the app adds its local usage to one secret gist; each copy shows the combined bars, calendar and money per subscription. Usage is shared as daily token totals per model — no prompts, paths or project names. Since macOS 3.4.0 / Linux 0.5.0, machines also share [limits from other computers](#limits-from-other-computers). There is a Linux port for Astra Linux — see [Linux](#linux-astra-linux) ([protocol](docs/sync-protocol.md)).
 - **You choose what the menu bar shows** — pick which number sits on each side of the slash (5‑hour, weekly, or the per‑model limit) and in which order, or clear the right‑hand one for a single figure. Settings → *In the menu bar*. Without a 5-hour window, the account shows only its weekly percentage. The strip updates the moment you tap.
-- **Codex reset credits** — if you've banked rate‑limit resets, a small ⟳ badge on the Codex card shows how many you have.
+- **Claude and Codex reset credits** — in Simple view, a ⟳ count appears in the Claude card header (the model percentage stays below the ring) and in the opening of the Codex ring; Advanced view shows **Resets in reserve**. Claude's count comes from the account signed in on this Mac and is shown only when the server reports it; the public Linux 0.5.2 publisher does not send it, and the app only displays it — use Claude resets at claude.ai → Settings → Usage.
 - **Color warnings** — numbers and gauges turn amber at ≥50% and red at ≥80% of a limit.
 - **Detailed popover** — click the tray icon for ring gauges, exact percentages, and reset times.
 - **Click a card** to open the relevant limits page in your browser; a Claude Code or Codex card from another machine that needs sign-in opens **Sign in on &lt;machine&gt;** in the panel.
@@ -203,7 +203,7 @@ Refresh and interval instructions cover macOS 3.4.6 and **Linux 0.5.2**.
 - **Refresh now** — the small icon beside Settings requests fresh limits without waiting for the local schedule or error backoff. Each provider has a 30-second guard and one request at a time; server Retry-After still applies. Status and data time fit inside each card. With GitHub sync on, accounts not signed in on this Mac are refreshed by re-reading GitHub, and the Mac's own Codex account follows the 15-minute floor described in [How Auto polling works](#how-auto-polling-works).
 - **Refresh interval** — choose **15 minutes / 30 minutes / 1 hour / 4 hours**. The default is 30 minutes; saved supported choices are preserved, and old 1/5-minute settings migrate to 30 minutes.
 - **Adaptive polling (A)** — active usage returns polling to 15 minutes; quiet readings extend it to 30 minutes, 1 hour, then 4 hours, independently per provider. Auto highlights A and the actual intervals of enabled providers; different intervals highlight both segments. Tooltips map intervals to providers; there is no separate frequency label. With both subscriptions off, no interval is highlighted; A may remain selected. Auto is off by default.
-- **Sound alerts (optional)** — a cheerful chime when a 5h or weekly limit *resets*, and a sad shutdown‑style tone when **any** limit is *reached*, per‑model ones included; choose a sound per event in the in‑app settings (⚙).
+- **Sound alerts (optional)** — a cheerful chime when a 5h or weekly limit *resets*, and a sad shutdown‑style tone when **any** limit is *reached*, per‑model ones included; choose a sound per event in the in‑app settings (⚙). The 5-hour sound settings appear only when at least one account, including a hidden one, has a 5-hour window; they return with your previous choice when the window reappears.
 - **Automatic updates** — checks for new releases in the background (on launch + every 6 h); when one appears, a dot badges the tray icon and the ⚙ gear. In Settings, **What's new** shows the accumulated release notes for every version you skipped, and **Download** → live progress bar → **Install & Relaunch** takes you straight to the latest. No Sparkle, no notarization required.
 - **Bilingual (RU / EN)** — switch the whole interface between Russian and English in Settings; release notes load in the chosen language too. Russian by default.
 - **Light & dark** menu bar, retina‑crisp.
@@ -300,7 +300,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.6.dmg` from the [macOS 3.4.6 release](../../releases/tag/v3.4.6).
+1. Download `ClaudeCodexLimits-3.4.7.dmg` from the [macOS 3.4.7 release](../../releases/tag/v3.4.7).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -342,7 +342,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.6.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.7.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -356,7 +356,7 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.6 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.7 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
 - **Click a card** → open that product's limits page in the browser; on the Mac, a Claude Code or Codex card from another machine that needs sign-in opens instructions for that machine in the panel.
@@ -376,7 +376,7 @@ Opening the panel in Auto keeps its schedule. Errors and cached responses extend
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.6.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.7.dmg
 ```
 
 ## Project layout
