@@ -1276,6 +1276,7 @@ private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check:
     let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
     var claude = c3PreviewView()
     claude.data.session = 23; claude.data.weekly = 47; claude.data.scoped?.percent = 55
+    claude.data.resetCredits = nil // K346 covers the unknown-credit, window-only Claude rows.
     var claudeWeekOnly = claude
     claudeWeekOnly.data.session = nil; claudeWeekOnly.data.sessionReset = nil
     var codex = c3PreviewView(product: "codex", identity: 2, machines: ["mac"])
@@ -1349,6 +1350,410 @@ private func renderK346QuotaPreviews(previewDir: URL, k345Directory: URL, check:
         }
     }
     render("k346-claude-without-session-codex-with-session-simple-ru.png", language: "ru", advanced: false, views: [claudeWeekOnly, codex])
+}
+
+// 3.4.7-Б: compare actual @2x Simple raster regions. The badge has no
+// independent Hit/record hook, so use a render without credits as a control.
+// Crops use top-origin image coordinates, the same coordinates as card slots.
+private struct K347CreditsRender {
+    let height: CGFloat
+    let image: CGImage?
+    let slots: [CGRect]
+    let hits: [Hit]
+    let advancedCards: [AdvCard]
+    let cardHeights: [CGFloat]
+    let elements: [AdvancedDrawElement]
+}
+
+private func k347CreditRegionEqual(_ first: K347CreditsRender, _ second: K347CreditsRender, _ rect: CGRect) -> Bool? {
+    let pixels = CGRect(x: rect.minX * 2, y: rect.minY * 2, width: rect.width * 2, height: rect.height * 2).integral
+    guard pixels.width > 0, pixels.height > 0,
+          let firstImage = first.image, let secondImage = second.image,
+          let a = firstImage.cropping(to: pixels), let b = secondImage.cropping(to: pixels) else { return nil }
+    let width: Int = Int(pixels.width)
+    let height: Int = Int(pixels.height)
+    let aSize: Bool = a.width == width && a.height == height
+    let bSize: Bool = b.width == width && b.height == height
+    guard aSize, bSize, let ca = bitmapContext(width, height), let cb = bitmapContext(width, height) else { return nil }
+    let bounds = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+    ca.draw(a, in: bounds)
+    cb.draw(b, in: bounds)
+    guard let ad = ca.data, let bd = cb.data else { return nil }
+    // Compare active pixel bytes only, never alignment padding in the bitmap.
+    for row in 0..<height {
+        let ar = ad.advanced(by: row * ca.bytesPerRow)
+        let br = bd.advanced(by: row * cb.bytesPerRow)
+        let av = Data(bytes: ar, count: width * 4)
+        let bv = Data(bytes: br, count: width * 4)
+        if av != bv { return false }
+    }
+    return true
+}
+
+private func k347CreditBadge(_ slot: CGRect, count: Int, header: Bool) -> CGRect {
+    let label = ctAttr(String(count), ctFont(10, .semibold), cg(.white))
+    let textWidth: CGFloat = ceil(lineWidth(CTLineCreateWithAttributedString(label)))
+    let width: CGFloat = 6 + 9 + 2.5 + textWidth + 7
+    let x: CGFloat = header ? slot.maxX - 27 - width : slot.midX - width / 2
+    // card header extra is 13, ring centre is 84 below that, pill is 22 below centre.
+    let top: CGFloat = header ? slot.minY + 13 : slot.minY + 13 + 84 + 22
+    return CGRect(x: x, y: top, width: width, height: 16)
+}
+
+private func k347CreditBadgeMatches(_ actual: K347CreditsRender, _ control: K347CreditsRender,
+                                    slot: CGRect, badge: CGRect, checkID: String) -> Bool {
+    // Require changed pixels at each of the four expected edges, plus no
+    // changed pixels in the surrounding band. This checks position, width
+    // and the 16pt height without relying on font antialiasing colours.
+    let band = CGRect(x: slot.minX + 10, y: badge.minY - 2, width: slot.width - 20, height: badge.height + 4)
+    let outside = [
+        CGRect(x: band.minX, y: band.minY, width: band.width, height: 2),
+        CGRect(x: band.minX, y: badge.maxY, width: band.width, height: 2),
+        CGRect(x: band.minX, y: badge.minY, width: badge.minX - band.minX, height: badge.height),
+        CGRect(x: badge.maxX, y: badge.minY, width: band.maxX - badge.maxX, height: badge.height)
+    ]
+    let edges = [
+        CGRect(x: badge.midX - 2, y: badge.minY, width: 4, height: 2),
+        CGRect(x: badge.midX - 2, y: badge.maxY - 2, width: 4, height: 2),
+        CGRect(x: badge.minX, y: badge.midY - 2, width: 2, height: 4),
+        CGRect(x: badge.maxX - 2, y: badge.midY - 2, width: 2, height: 4)
+    ]
+    let outsideUnchanged: Bool = outside.allSatisfy { (rect: CGRect) -> Bool in
+        k347CreditRegionEqual(actual, control, rect) == true
+    }
+    let edgesChanged: Bool = edges.allSatisfy { (rect: CGRect) -> Bool in
+        k347CreditRegionEqual(actual, control, rect) == false
+    }
+    if !outsideUnchanged || !edgesChanged {
+        print("DIAG \(checkID) badge=\(badge) outsideUnchanged=\(outsideUnchanged) edgesChanged=\(edgesChanged)")
+    }
+    return outsideUnchanged && edgesChanged
+}
+
+private func k347CreditCardChecks(previewDir: URL, check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K347 banked reset card rendering")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+
+    let now = C3_PREVIEW_NOW
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    let empty = LimitData(present: false)
+    var claude = c3PreviewView(product: "claude", machines: ["vps"])
+    claude.caption = ""; claude.tier = nil
+    claude.data.session = nil; claude.data.sessionReset = nil
+    claude.data.weekly = 99; claude.data.scoped?.percent = 90
+    claude.data.resetCredits = 2
+    var codex = c3PreviewView(product: "codex", identity: 2, machines: ["mac"])
+    codex.isLocal = true; codex.caption = ""; codex.data.source = nil
+    codex.data.session = nil; codex.data.sessionReset = nil
+    codex.data.weekly = 57; codex.data.resetCredits = 1
+
+    func render(_ views: [AccountView], language: String = "ru", advanced: Bool = false,
+                heightOverride: CGFloat? = nil) -> K347CreditsRender {
+        var prefs = saved
+        prefs["lang"] = language
+        prefs["advanced"] = advanced
+        prefs["advHistExpanded"] = false
+        prefs["advHistProduct"] = "claude"
+        prefs["monitor_claude"] = views.contains { (view: AccountView) -> Bool in view.product == "claude" }
+        prefs["monitor_codex"] = views.contains { (view: AccountView) -> Bool in view.product == "codex" }
+        prefs["hiddenAccounts"] = [String]()
+        prefs["menuAccount"] = [String: String]()
+        prefs["interval"] = 1800
+        prefs["autoPoll"] = true
+        prefs["accountSubscriptionUSD"] = [String: Double]()
+        prefs["productSubscriptionUSD"] = [String: Double]()
+        defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+        var frame = RemoteAccountFrame(now: now, sync: sync, allViews: views, visibleViews: views, displayedViews: views)
+        frame.subscriptions = historySubscriptions(views: views, index: historyPreviewIndex(views),
+            now: now, language: language)
+        return withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> K347CreditsRender in
+            let height: CGFloat = heightOverride ?? mainPanelHeight(empty, empty)
+            let slots = remoteSimplePanelLayout(views: views, now: now).cards
+            let cards: [AdvCard] = advanced ? advCards(empty, empty) : []
+            let cardHeights = cards.map { (card: AdvCard) -> CGFloat in card.height }
+            guard height.isFinite, height > 0,
+                  let ctx = bitmapContext(Int(PANEL_W * 2), Int(ceil(height * 2))) else {
+                return K347CreditsRender(height: height, image: nil, slots: slots, hits: [], advancedCards: cards, cardHeights: cardHeights, elements: [])
+            }
+            ctx.scaleBy(x: 2, y: 2)
+            let size = CGSize(width: PANEL_W, height: height)
+            var elements: [AdvancedDrawElement] = []
+            let hits: [Hit]
+            if advanced {
+                hits = drawAdvanced(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: now,
+                    record: { (element: AdvancedDrawElement) -> Void in elements.append(element) })
+            } else {
+                hits = drawPanel(ctx, size: size, claude: empty, codex: empty, interval: 1800, updated: now)
+            }
+            return K347CreditsRender(height: height, image: ctx.makeImage(), slots: slots, hits: hits,
+                advancedCards: cards, cardHeights: cardHeights, elements: elements)
+        }
+    }
+    func cardSlot(_ scene: K347CreditsRender, index: Int = 0) -> CGRect? {
+        guard scene.slots.indices.contains(index) else { return nil }
+        return scene.slots[index]
+    }
+    func equal(_ a: K347CreditsRender, _ b: K347CreditsRender, _ rect: CGRect) -> Bool {
+        k347CreditRegionEqual(a, b, rect) == true
+    }
+    func header(_ slot: CGRect) -> CGRect {
+        CGRect(x: slot.minX + 10, y: slot.minY + 10, width: slot.width - 20, height: 22)
+    }
+    func ring(_ slot: CGRect) -> CGRect {
+        CGRect(x: slot.midX - 45, y: slot.minY + 13 + 84 + 22, width: 90, height: 16)
+    }
+    func withoutCredits(_ view: AccountView) -> AccountView {
+        var result = view
+        result.data.resetCredits = nil
+        return result
+    }
+
+    let withModel = render([claude])
+    let control = render([withoutCredits(claude)])
+    guard let slot = cardSlot(withModel) else {
+        print("DIAG K347-44 missing Claude card slot")
+        check(false, "K347-44 Claude card slot unavailable")
+        return
+    }
+    let headerBadge = k347CreditBadge(slot, count: 2, header: true)
+    let bothGeometry: Bool = k347CreditBadgeMatches(withModel, control, slot: slot, badge: headerBadge, checkID: "K347-44")
+    let modelUnchanged: Bool = equal(withModel, control, ring(slot))
+    var noModel = claude
+    noModel.data.scoped = nil
+    // The no-model control has a 15pt shorter card. Keep the bitmap height
+    // fixed for the differential ring comparison so the panel gradient agrees.
+    let noModelControl = render([withoutCredits(noModel)], heightOverride: control.height)
+    let noModelCredits = render([noModel], heightOverride: control.height)
+    let modelDrawn: Bool = k347CreditRegionEqual(control, noModelControl, ring(slot)) == false
+    let modelBoth: Bool = bothGeometry && modelUnchanged && modelDrawn
+    if !modelBoth {
+        print("DIAG K347-44 geometry=\(bothGeometry) modelUnchanged=\(modelUnchanged) modelDrawn=\(modelDrawn) badge=\(headerBadge) slot=\(slot)")
+    }
+    check(modelBoth, "K347-44 Claude draws the 16pt header badge at the specified edges and keeps the model pill in the ring")
+
+    let emptyRingUnchanged: Bool = equal(noModelCredits, noModelControl, ring(slot))
+    let noModelHeader: Bool = k347CreditBadgeMatches(noModelCredits, noModelControl, slot: slot, badge: headerBadge, checkID: "K347-45")
+    if !emptyRingUnchanged || !noModelHeader {
+        print("DIAG K347-45 ringUnchanged=\(emptyRingUnchanged) header=\(noModelHeader)")
+    }
+    check(emptyRingUnchanged && noModelHeader, "K347-45 without a scoped limit Claude still draws its badge only in the header")
+
+    // Compare the long title against a control rendered from the exact fitted
+    // string at the independently specified reduced title width.
+    AppKitSelfTestWatchdog.shared.begin("K347-46 credit title fit")
+    var long = claude
+    let longName = String(repeating: "W", count: 32)
+    long.caption = longName; long.customCaption = longName
+    let longPlain = render([withoutCredits(long)])
+    var zero = long
+    zero.data.resetCredits = 0
+    let longZero = render([zero])
+    let longBanked = render([long])
+    let titleWidth: CGFloat = slot.width - 64 - headerBadge.width - 6
+    let fitted = fitAttr(longName, maxW: titleWidth) { (text: String) -> NSAttributedString in
+        ctAttr(text, ctFont(12.5, .semibold), cg(gray(1, 0.9)))
+    }.string
+    var reference = withoutCredits(long)
+    reference.caption = fitted; reference.customCaption = fitted
+    let titleReference = render([reference])
+    let titleX: CGFloat = slot.minX + 39
+    let titleRect = CGRect(x: titleX, y: slot.minY + 14,
+        width: headerBadge.minX - titleX - 2, height: 14)
+    let titleMatches: Bool = equal(longBanked, titleReference, titleRect)
+    let actuallyShortened: Bool = k347CreditRegionEqual(longPlain, titleReference, titleRect) == false
+    let zeroHeader: Bool = equal(longZero, longPlain, header(slot))
+    let zeroRing: Bool = equal(longZero, longPlain, ring(slot))
+    let titleOK: Bool = titleMatches && actuallyShortened
+    let zeroOK: Bool = zeroHeader && zeroRing
+    if !titleOK || !zeroOK {
+        print("DIAG K347-46 titleMatches=\(titleMatches) shortened=\(actuallyShortened) width=\(titleWidth) fitted=\(fitted) zeroHeader=\(zeroHeader) zeroRing=\(zeroRing)")
+    }
+    check(titleOK && zeroOK, "K347-46 Claude subtracts badge width plus 6 from the title budget; zero keeps the nil-credit title and ring")
+
+    AppKitSelfTestWatchdog.shared.begin("K347-47 Codex ring badge")
+    let codexBanked = render([codex])
+    let codexPlain = render([withoutCredits(codex)])
+    let codexBadge = k347CreditBadge(slot, count: 1, header: false)
+    let codexRing: Bool = k347CreditBadgeMatches(codexBanked, codexPlain, slot: slot, badge: codexBadge, checkID: "K347-47")
+    let codexHeader: Bool = equal(codexBanked, codexPlain, header(slot))
+    if !codexRing || !codexHeader {
+        print("DIAG K347-47 ring=\(codexRing) header=\(codexHeader) badge=\(codexBadge)")
+    }
+    check(codexRing && codexHeader, "K347-47 Codex keeps the reset badge centred in the lower ring opening")
+
+    AppKitSelfTestWatchdog.shared.begin("K347-48 stale and signed-out cards")
+    var stale = claude
+    stale.isLocal = true; stale.data.source = nil
+    stale.data.asOf = now.addingTimeInterval(-5 * 3600)
+    let staleFixture: Bool = isStale(stale.data, now)
+    let staleWith = render([stale])
+    let staleWithout = render([withoutCredits(stale)])
+    let staleHeader: Bool = equal(staleWith, staleWithout, header(slot))
+    let staleRing: Bool = equal(staleWith, staleWithout, ring(slot))
+    var loggedOut = stale
+    loggedOut.data.auth = .loggedOut
+    loggedOut.data.weekly = nil; loggedOut.data.weeklyReset = nil; loggedOut.data.scoped = nil
+    let loginWith = render([loggedOut])
+    let loginWithout = render([withoutCredits(loggedOut)])
+    let loginHeader: Bool = equal(loginWith, loginWithout, header(slot))
+    let loginRing: Bool = equal(loginWith, loginWithout, ring(slot))
+    var expired = loggedOut
+    expired.data.auth = .expired
+    let expiredWith = render([expired])
+    let expiredWithout = render([withoutCredits(expired)])
+    let expiredHeader: Bool = equal(expiredWith, expiredWithout, header(slot))
+    let expiredRing: Bool = equal(expiredWith, expiredWithout, ring(slot))
+    var remoteStale = claude
+    remoteStale.state = .stale
+    remoteStale.data.asOf = stale.data.asOf
+    remoteStale.data.source?.asOf = stale.data.asOf
+    remoteStale.data.source?.freshUntil = now.addingTimeInterval(-3600)
+    let remoteStaleFixture: Bool = isStale(remoteStale.data, now)
+    let remoteWith = render([remoteStale])
+    let remoteWithout = render([withoutCredits(remoteStale)])
+    let remoteBadge: Bool = k347CreditBadgeMatches(remoteWith, remoteWithout, slot: slot, badge: headerBadge, checkID: "K347-48")
+    let localOK: Bool = staleFixture && staleHeader && staleRing
+    let loginOK: Bool = loginHeader && loginRing && expiredHeader && expiredRing
+    let remoteOK: Bool = remoteStaleFixture && remoteBadge
+    if !localOK || !loginOK || !remoteOK {
+        print("DIAG K347-48 stale=\(staleFixture) staleHeader=\(staleHeader) staleRing=\(staleRing) loginHeader=\(loginHeader) loginRing=\(loginRing) expiredHeader=\(expiredHeader) expiredRing=\(expiredRing) remoteStale=\(remoteStaleFixture) remoteBadge=\(remoteBadge)")
+    }
+    check(localOK && loginOK && remoteOK, "K347-48 stale local and login problem cards suppress the badge; stale remote retains it")
+
+    func creditsRows(_ result: K347CreditsRender) -> [AdvRow] {
+        result.advancedCards.first?.rows.filter { (row: AdvRow) -> Bool in row.kind == .credits } ?? []
+    }
+    func creditRowMatches(_ result: K347CreditsRender, value: Int) -> Bool {
+        let rows = creditsRows(result)
+        let onlyOne: Bool = rows.count == 1
+        let amount: Bool = rows.first?.credits == value
+        let height: Bool = rows.first?.height == 24
+        let last: Bool = result.advancedCards.first?.rows.last?.kind == .credits
+        return onlyOne && amount && height && last
+    }
+    func drawnCardHeight(_ result: K347CreditsRender) -> CGFloat? {
+        result.elements.first { (element: AdvancedDrawElement) -> Bool in element.id == "card:0" }?.rect.height
+    }
+    AppKitSelfTestWatchdog.shared.begin("K347-49 Claude Advanced credits")
+    let claudeNil = render([withoutCredits(claude)], advanced: true)
+    var claudeZero = claude
+    claudeZero.data.resetCredits = 0
+    let claude0 = render([claudeZero], advanced: true)
+    let claude2 = render([claude], advanced: true)
+    let nilRows: Bool = creditsRows(claudeNil).isEmpty
+    let zeroRows: Bool = creditRowMatches(claude0, value: 0)
+    let twoRows: Bool = creditRowMatches(claude2, value: 2)
+    func grewBy25(_ result: K347CreditsRender) -> Bool {
+        guard let base = claudeNil.cardHeights.first, let card = result.cardHeights.first,
+              let drawnBase = drawnCardHeight(claudeNil), let drawn = drawnCardHeight(result) else { return false }
+        let cardDelta: Bool = card - base == 25
+        let drawnDelta: Bool = drawn - drawnBase == 25
+        let windowDelta: Bool = result.height - claudeNil.height == 25
+        let matches: Bool = cardDelta && drawnDelta && windowDelta
+        if !matches {
+            print("DIAG K347-49 modelBefore=\(base) modelAfter=\(card) drawnBefore=\(drawnBase) drawnAfter=\(drawn) cardDelta=\(cardDelta) drawnDelta=\(drawnDelta) windowDelta=\(windowDelta)")
+        }
+        return matches
+    }
+    let grows0: Bool = grewBy25(claude0)
+    let grows2: Bool = grewBy25(claude2)
+    let claudeRows: Bool = nilRows && zeroRows && twoRows
+    let claudeGeometry: Bool = grows0 && grows2
+    if !claudeRows || !claudeGeometry {
+        print("DIAG K347-49 nil=\(nilRows) zero=\(zeroRows) two=\(twoRows) grows0=\(grows0) grows2=\(grows2) heights=\([claudeNil.height, claude0.height, claude2.height])")
+    }
+    check(claudeRows && claudeGeometry, "K347-49 known zero or two adds one 24pt Claude Advanced credit row and 25pt to card and panel")
+
+    AppKitSelfTestWatchdog.shared.begin("K347-50 Codex Advanced credits")
+    let codexNil = render([withoutCredits(codex)], advanced: true)
+    var codexZero = codex
+    codexZero.data.resetCredits = 0
+    let codex0 = render([codexZero], advanced: true)
+    let codex1 = render([codex], advanced: true)
+    let codexNilRows: Bool = creditRowMatches(codexNil, value: 0)
+    let codexZeroRows: Bool = creditRowMatches(codex0, value: 0)
+    let codexOneRows: Bool = creditRowMatches(codex1, value: 1)
+    let model0: Bool = codexNil.cardHeights.first == codex0.cardHeights.first
+    let model1: Bool = codexNil.cardHeights.first == codex1.cardHeights.first
+    let models: Bool = model0 && model1
+    let drawnBase: CGFloat? = drawnCardHeight(codexNil)
+    let drawnExists: Bool = drawnBase != nil
+    let drawn0: Bool = drawnBase == drawnCardHeight(codex0)
+    let drawn1: Bool = drawnBase == drawnCardHeight(codex1)
+    let drawn: Bool = drawnExists && drawn0 && drawn1
+    let window0: Bool = codexNil.height == codex0.height
+    let window1: Bool = codexNil.height == codex1.height
+    let codexRows: Bool = codexNilRows && codexZeroRows && codexOneRows
+    let codexGeometry: Bool = models && drawn && window0 && window1
+    if !codexRows || !codexGeometry {
+        print("DIAG K347-50 nil=\(codexNilRows) zero=\(codexZeroRows) one=\(codexOneRows) model=\(models) drawnExists=\(drawnExists) drawn0=\(drawn0) drawn1=\(drawn1) window0=\(window0) window1=\(window1)")
+    }
+    check(codexRows && codexGeometry, "K347-50 Codex always has the same Advanced credit row including nil and zero")
+
+    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k347-previews", isDirectory: true)
+    let ready: Bool = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
+    for language in ["ru", "en"] {
+        for advanced in [false, true] {
+            let mode: String = advanced ? "advanced" : "simple"
+            let name = "k347-reset-credits-\(mode)-\(language).png"
+            AppKitSelfTestWatchdog.shared.begin("K347 " + name)
+            let result = render([claude, codex], language: language, advanced: advanced)
+            let layoutOK: Bool
+            if advanced {
+                let cards = result.advancedCards
+                let hasTwo: Bool = cards.count == 2
+                let claudeRow: Bool = cards.first?.rows.last?.credits == 2
+                let codexRow: Bool = cards.last?.rows.last?.credits == 1
+                let drawn = result.elements.filter { (element: AdvancedDrawElement) -> Bool in element.id.hasPrefix("card:") }
+                let recordCount: Bool = drawn.count == 2
+                let claudeKind: Bool = cards.first?.rows.last?.kind == .credits
+                let codexKind: Bool = cards.last?.rows.last?.kind == .credits
+                let rowKinds: Bool = claudeKind && codexKind
+                layoutOK = hasTwo && claudeRow && codexRow && recordCount && rowKinds
+            } else {
+                let views = [claude, codex]
+                let hasTwo: Bool = result.slots.count == 2
+                let hitsMatch: Bool = zip(views, result.slots).allSatisfy { (pair: (AccountView, CGRect)) -> Bool in
+                    let (view, slot) = pair
+                    let rect = CGRect(x: slot.minX, y: result.height - slot.maxY, width: slot.width, height: slot.height)
+                    let id = "open:" + remoteCardActionURL(product: view.product)
+                    return result.hits.contains { (hit: Hit) -> Bool in
+                        let correctID: Bool = hit.id == id
+                        let correctRect: Bool = hit.rect == rect
+                        return correctID && correctRect
+                    }
+                }
+                let controlPair = render([withoutCredits(claude), withoutCredits(codex)], language: language)
+                let rasterOK: Bool
+                if let left = cardSlot(result), let right = cardSlot(result, index: 1) {
+                    let cb = k347CreditBadge(left, count: 2, header: true)
+                    let xb = k347CreditBadge(right, count: 1, header: false)
+                    let claudeHeader: Bool = k347CreditBadgeMatches(result, controlPair,
+                        slot: left, badge: cb, checkID: "K347-PNG " + name)
+                    let codexRing: Bool = k347CreditBadgeMatches(result, controlPair,
+                        slot: right, badge: xb, checkID: "K347-PNG " + name)
+                    let modelRing: Bool = equal(result, controlPair, ring(left))
+                    rasterOK = claudeHeader && codexRing && modelRing
+                    if !rasterOK {
+                        print("DIAG K347-PNG \(name) claudeHeader=\(claudeHeader) codexRing=\(codexRing) modelRing=\(modelRing)")
+                    }
+                } else { rasterOK = false }
+                layoutOK = hasTwo && hitsMatch && rasterOK
+            }
+            let ok: Bool
+            if ready, layoutOK, let image = result.image,
+               image.width == Int(PANEL_W * 2), image.height == Int(ceil(result.height * 2)),
+               let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,
+                   "public.png" as CFString, 1, nil) {
+                CGImageDestinationAddImage(destination, image, nil)
+                ok = CGImageDestinationFinalize(destination)
+            } else { ok = false }
+            if !ok { print("DIAG K347-PNG \(name) directory=\(ready) layout=\(layoutOK) height=\(result.height)") }
+            check(ok, "K347-PNG " + name)
+        }
+    }
 }
 
 // Independent 3.4.6 hit geometry, expressed in top-origin coordinates.
@@ -2502,6 +2907,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
     k347DrawWiringCheck(check)
     k347OpenSoundsChecks(check)
     renderK347SoundsPreviews(previewDir: previewDir, check: check)
+    k347CreditCardChecks(previewDir: previewDir, check: check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }

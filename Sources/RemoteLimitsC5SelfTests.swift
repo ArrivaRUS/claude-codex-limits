@@ -2410,7 +2410,9 @@ private func k346ClaudeSessions(_ check: C5Check) {
         let io = ClaudeQuotaIO(keychain: { operation, _ in
             operation == "read" ? (.success, credentials) : (.failure(37), "")
         }, permissionRead: { _ in (.failure(37), "") }, http: { url, method, _, _, _, _ in
-            guard url.hasSuffix("/api/oauth/usage"), method == "GET" else { return (0, nil, nil, [:]) }
+            let endpointMatches: Bool = url == "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
+            let methodMatches: Bool = method == "GET"
+            guard endpointMatches, methodMatches else { return (0, nil, nil, [:]) }
             return (status, bytes, nil, [:])
         }, now: { at }, credentialWrite: { "never" })
         return fetchClaude(io: io)
@@ -2899,6 +2901,285 @@ private func k347MoneyNoteChecks(_ check: C5Check) {
     }
 }
 
+// 3.4.7-Б: all quota inputs, including the current time, are synthetic.
+private func k347ResetCreditCountChecks(_ check: C5Check) {
+    let now = ISO8601DateFormatter().date(from: "2026-12-25T08:00:00Z")!
+    func count(_ grants: [Any]) -> Int? {
+        let block: [String: Any] = ["eligible": true, "grants": grants]
+        return claudeResetCredits(["cedar_ember": block], now: now)
+    }
+    func payload(eligible: Any, grants: Any) -> [String: Any] {
+        let block: [String: Any] = ["eligible": eligible, "grants": grants]
+        return ["cedar_ember": block]
+    }
+    let missingOrInvalid: [[String: Any]] = [
+        [:], ["cedar_ember": NSNull()], ["cedar_ember": "invalid"], ["cedar_ember": [Any]()],
+        ["cedar_ember": ["grants": [Any]()]],
+        payload(eligible: false, grants: [Any]()),
+        payload(eligible: NSNumber(value: 1), grants: [Any]()),
+        payload(eligible: "true", grants: [Any]()),
+        payload(eligible: NSNull(), grants: [Any]()),
+        ["cedar_ember": ["eligible": true]],
+        payload(eligible: true, grants: NSNull()),
+        payload(eligible: true, grants: [String: Any]()),
+        payload(eligible: true, grants: "invalid")
+    ]
+    let unknown: Bool = missingOrInvalid.allSatisfy { (payload: [String: Any]) -> Bool in
+        claudeResetCredits(payload, now: now) == nil
+    }
+    check(unknown, "K347-31 unknown or ineligible cedar_ember is nil and requires JSON true plus a grants array")
+
+    let empty: Bool = count([]) == 0
+    let live: Bool = count([["resets_left": 1], ["resets_left": 1]]) == 2
+    let summed: Bool = count([["resets_left": 2], ["resets_left": 3]]) == 5
+    check(empty && live && summed, "K347-32 eligible empty is zero and positive grants sum their remaining resets")
+
+    let good: [String: Any] = ["resets_left": 2]
+    let invalidValues: [Any] = [true, false, 1.5, "3", 0, -4, NSNull()]
+    let invalidSkipped: Bool = invalidValues.allSatisfy { (value: Any) -> Bool in
+        let invalid: [String: Any] = ["resets_left": value]
+        return count([good, invalid]) == 2
+    }
+    let paused: [String: Any] = ["resets_left": 8, "paused": true]
+    let unpaused: [String: Any] = ["resets_left": 3, "paused": false]
+    let numericPaused: [String: Any] = ["resets_left": 1, "paused": NSNumber(value: 1)]
+    let mixed: [Any] = [good, NSNull(), 7, [Any](), "invalid", [String: Any](),
+        paused, unpaused, numericPaused]
+    let mixedMatches: Bool = count(mixed) == 6
+    check(invalidSkipped && mixedMatches, "K347-33 invalid/non-object/paused grants are skipped individually, not counted")
+
+    let timed: [[String: Any]] = [
+        ["resets_left": 2, "starts_at": "2026-12-25T08:00:00Z", "ends_at": "2026-12-25T08:00:00Z"],
+        ["resets_left": 10, "starts_at": "2026-12-25T08:00:01Z"],
+        ["resets_left": 20, "ends_at": "2026-12-25T07:59:59Z"],
+        ["resets_left": 3],
+        ["resets_left": 4, "starts_at": "invalid", "ends_at": "not-a-date"],
+        ["resets_left": 5, "starts_at": NSNull(), "ends_at": 7]
+    ]
+    let inclusive: Bool = count([timed[0]]) == 2
+    let future: Bool = count([timed[1]]) == 0
+    let past: Bool = count([timed[2]]) == 0
+    let unrestricted: Bool = count(Array(timed.dropFirst(3))) == 12
+    let allTimed: Bool = count(timed) == 14
+    let boundaries: Bool = inclusive && future && past
+    check(boundaries && unrestricted && allTimed,
+          "K347-34 start/end boundaries include equality, future/expired grants are excluded and missing/bad dates are unrestricted")
+
+    // The offset (and optional fraction) must parse even for grants on the
+    // wrong side of now. Dates are a minute apart so both second and
+    // microsecond precision have the same expected eligibility.
+    let micro: [[String: Any]] = [
+        ["resets_left": 2, "starts_at": "2026-12-25T07:59:00.123456+00:00",
+            "ends_at": "2026-12-25T11:01:00.123456+03:00"],
+        ["resets_left": 10, "starts_at": "2026-12-25T11:01:00.123456+03:00"],
+        ["resets_left": 20, "ends_at": "2026-12-25T07:59:00.123456+00:00"],
+        ["resets_left": 3, "starts_at": "2026-12-25T10:59:00+03:00",
+            "ends_at": "2026-12-25T08:01:00+00:00"],
+        ["resets_left": 30, "starts_at": "2026-12-25T11:01:00+03:00"],
+        ["resets_left": 40, "ends_at": "2026-12-25T10:59:00+03:00"]
+    ]
+    let micros: Bool = count(Array(micro.prefix(3))) == 2
+    let plainOffset: Bool = count(Array(micro.suffix(3))) == 3
+    let total: Bool = count(micro) == 5
+    check(micros && plainOffset && total, "K347-35 ISO dates with and without fractional seconds and with offsets constrain grants")
+
+    let unavailable: [[String: Any]] = [
+        ["resets_left": 1, "usable_now": false, "use_requires_limit": true, "unavailable_reason": "fixture",
+            "cooldown_until": "2026-12-26T08:00:00Z", "at_limit": false],
+        ["resets_left": 1, "usable_now": true, "at_limit": true]
+    ]
+    let banked: Bool = count(unavailable) == 2
+    check(banked, "K347-36 immediate usability, cooldown and limit flags do not affect banked resets")
+
+    let below: Bool = count([["resets_left": 999]]) == 999
+    let boundary: Bool = count([["resets_left": 1000]]) == 1000
+    let overflow: Bool = count([["resets_left": 999], ["resets_left": 3]]) == 1000
+    let enormous: Bool = count([["resets_left": NSNumber(value: UInt64.max)]]) == 1000
+    check(below && boundary && overflow && enormous, "K347-37 reset count caps at 1000 before conversion or addition")
+}
+
+private func k347ResetCreditFetchChecks(_ check: C5Check) -> LimitData {
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    var prefs = saved
+    prefs["monitor_claude"] = true
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+
+    let fmt = ISO8601DateFormatter()
+    let now = fmt.date(from: "2026-12-25T08:00:00Z")!
+    let before = now.addingTimeInterval(-60)
+    let after = now.addingTimeInterval(60)
+    let endpoint = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1"
+    let expectedUA = "claude-cli/2.1.357 (external, cli)"
+    struct Request {
+        let url: String
+        let method: String
+        let agent: String?
+        let hasBody: Bool
+    }
+    struct FetchResult {
+        let data: LimitData
+        let calls: [Request]
+        let clockReads: Int
+    }
+
+    func fetch(_ eligible: Bool, windows: Bool) -> FetchResult {
+        let grant: [String: Any] = ["resets_left": 2, "starts_at": fmt.string(from: now),
+            "ends_at": fmt.string(from: now)]
+        let block: [String: Any] = ["eligible": eligible, "grants": [grant]]
+        var payload: [String: Any] = ["cedar_ember": block]
+        if windows {
+            payload["five_hour"] = ["utilization": 17]
+            payload["seven_day"] = ["utilization": 99]
+        }
+        let bytes = try? JSONSerialization.data(withJSONObject: payload)
+        let expiry = Int(now.addingTimeInterval(3600).timeIntervalSince1970 * 1000)
+        let credentials = #"{"claudeAiOauth":{"accessToken":"k347-fixture","expiresAt":\#(expiry),"subscriptionType":"max"}}"#
+        var requests: [Request] = []
+        var ticks: Int = 0
+        let io = ClaudeQuotaIO(keychain: { (operation: String, _: String?) -> (status: SyncKeychainStatus, out: String) in
+            operation == "read" ? (.success, credentials) : (.failure(37), "")
+        }, permissionRead: { (_: QuotaKeychainReadPermit) -> (status: SyncKeychainStatus, out: String) in
+            (.failure(37), "")
+        }, http: { (url: String, method: String, headers: [String: String], body: Data?, _: Double, _: Bool) -> SyncHTTPResult in
+            requests.append(Request(url: url, method: method, agent: headers["User-Agent"], hasBody: body != nil))
+            let urlOK: Bool = url == endpoint
+            let methodOK: Bool = method == "GET"
+            guard urlOK, methodOK else { return (0, nil, nil, [:]) }
+            return (200, bytes, nil, [:])
+        }, now: { () -> Date in
+            ticks += 1
+            if ticks == 1 { return before }
+            if ticks == 2 { return now }
+            return after
+        }, credentialWrite: { () -> String in "never" })
+        let data = fetchClaude(io: io)
+        return FetchResult(data: data, calls: requests, clockReads: ticks)
+    }
+    let eligible = fetch(true, windows: true)
+    let ineligible = fetch(false, windows: true)
+    let noWindows = fetch(true, windows: false)
+    func oneUsageRequest(_ result: FetchResult) -> Bool {
+        guard result.calls.count == 1, let call = result.calls.first else { return false }
+        let urlMatches: Bool = call.url == endpoint
+        let methodMatches: Bool = call.method == "GET"
+        let headerMatches: Bool = call.agent == UA
+        let noReset: Bool = !call.url.contains("reset_rate_limits")
+        let noBody: Bool = !call.hasBody
+        return urlMatches && methodMatches && headerMatches && noReset && noBody
+    }
+    let uaMatches: Bool = UA == expectedUA
+    let allRequests: Bool = [eligible, ineligible, noWindows].allSatisfy { (result: FetchResult) -> Bool in
+        oneUsageRequest(result)
+    }
+    check(uaMatches && allRequests, "K347-38 Claude uses just one GET with cedar_ember=1 and exact external CLI UA")
+
+    func correctWindows(_ data: LimitData) -> Bool {
+        let session: Bool = data.session == 17
+        let week: Bool = data.weekly == 99
+        let fresh: Bool = data.apiFresh && data.error == nil
+        return session && week && fresh
+    }
+    let goodWindows: Bool = correctWindows(eligible.data)
+    let goodCredits: Bool = eligible.data.resetCredits == 2
+    let otherWindows: Bool = correctWindows(ineligible.data)
+    let unknownCredits: Bool = ineligible.data.resetCredits == nil
+    check(goodWindows && goodCredits && otherWindows && unknownCredits,
+          "K347-39 fetch preserves quota windows and distinguishes known and ineligible resets")
+
+    let rejected: Bool = noWindows.data.error == "invalid usage response"
+    let notFresh: Bool = !noWindows.data.apiFresh && noWindows.data.asOf == nil
+    let cleanedCredits: Bool = noWindows.data.resetCredits == nil
+    check(rejected && notFresh && cleanedCredits, "K347-40 cedar_ember without any quota window is an invalid response and carries no credits")
+
+    let asOfMatches: Bool = eligible.data.asOf == now
+    let countedAtAsOf: Bool = eligible.data.resetCredits == 2
+    let clockMatches: Bool = eligible.clockReads == 2
+    check(asOfMatches && countedAtAsOf && clockMatches,
+          "K347-41 fetch uses one post-response clock reading for the inclusive grant boundary and asOf")
+    return eligible.data
+}
+
+private func k347ResetCreditCacheCheck(_ check: C5Check, data: LimitData) {
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k347-credits-" + UUID().uuidString)
+    do {
+        try fm.createDirectory(at: directory, withIntermediateDirectories: false)
+    } catch {
+        check(false, "K347-42 isolated quota cache directory unavailable")
+        return
+    }
+    defer { try? fm.removeItem(at: directory) }
+    let file = directory.appendingPathComponent("cache.json")
+    let values: [Int?] = [2, 0, nil]
+    var passes: Bool = true
+    for value in values {
+        var claude = data
+        claude.resetCredits = value
+        var absent = LimitData(present: false)
+        applyCache(&claude, &absent, path: file.path)
+        guard let cache = loadQuotaCache(path: file.path),
+              let entry = cache["claude"] as? [String: Any] else {
+            passes = false
+            continue
+        }
+        let saved: Bool = (entry["resetCredits"] as? Int) == value
+        let fieldPresent: Bool = (entry["resetCredits"] != nil) == (value != nil)
+        let restored = ReaderLocalSnapshot().restore(cache: cache).0
+        let restoredCredits: Bool = restored.resetCredits == value
+        let restoredQuota: Bool = restored.weekly == 99 && restored.asOf == data.asOf
+        let cached: Bool = restored.fromCache
+        let serialization: Bool = saved && fieldPresent
+        let restoration: Bool = restoredCredits && restoredQuota && cached
+        passes = passes && serialization && restoration
+    }
+    check(passes, "K347-42 Claude disk cache and startup restore retain positive and zero credits and omit unknown credits")
+}
+
+private func k347ResetCreditGistCheck(_ check: C5Check) {
+    let now = C5_NOW
+    let stamp = ISO8601DateFormatter().string(from: now)
+    let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(86_400))
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    let empty = LimitData(present: false)
+    let values: [Int?] = [2, 0, nil]
+    var passes: Bool = true
+    for value in values {
+        var account: [String: Any] = ["product": "claude", "label": "abcdef0123456789",
+            "status": "ok", "asOf": stamp, "plan": "max",
+            "windows": ["weekly": ["pct": 99, "resetAt": reset]],
+            "schedule": ["mode": "auto", "interval": 900]]
+        if let value = value { account["resetCredits"] = value }
+        let file: [String: Any] = ["schema": 1,
+            "machine": ["id": "k347-vps", "name": "vps", "os": "Linux"],
+            "updated": stamp, "lastSeenAt": stamp, "accounts": [account]]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: file) else {
+            passes = false
+            continue
+        }
+        let cache = mergeV11(["machine-k347-vps.json": String(decoding: bytes, as: UTF8.self)],
+            excluding: "k347-mac", now: now)
+        let frame = remoteAccountFrame(local: (empty, empty), localIds: [:], remote: cache, hidden: [],
+            menu: [:], sync: sync, now: now)
+        let merged: Bool = cache.accounts?.first?.resetCredits == value
+        let oneCard: Bool = frame.visibleViews.count == 1
+        guard let view = frame.visibleViews.first else {
+            passes = false
+            continue
+        }
+        let presented = remotePresentationView(view, sync: sync, now: now)
+        let sourceMatches: Bool = presented.data.source?.machineId == "k347-vps"
+        let remoteClaude: Bool = presented.product == "claude" && !presented.isLocal
+        let quotaMatches: Bool = presented.data.weekly == 99
+        let creditsMatch: Bool = presented.data.resetCredits == value
+        let identityMatches: Bool = oneCard && sourceMatches && remoteClaude
+        let valuesMatch: Bool = merged && quotaMatches && creditsMatch
+        passes = passes && identityMatches && valuesMatch
+    }
+    check(passes, "K347-43 Claude Linux-style gist credits including zero reach the visible remote card; absent stays nil")
+}
+
 private func k346PublishedMachineDisappears(file: String, machineID: String, now: Date) -> Bool {
     let fm = FileManager.default
     let directory = fm.temporaryDirectory.appendingPathComponent("ccl-k346-reader-" + UUID().uuidString)
@@ -3352,6 +3633,10 @@ func runRemoteLimitsC5SelfTests(check: (Bool, String) -> Void) -> ((Bool, String
     k346ClaudeSessions(check)
     k347SoundModelChecks(check); k347AlarmChecks(check)
     k347MoneyNoteChecks(check)
+    k347ResetCreditCountChecks(check)
+    let k347Credits = k347ResetCreditFetchChecks(check)
+    k347ResetCreditCacheCheck(check, data: k347Credits)
+    k347ResetCreditGistCheck(check)
     k346MachineAgeChecks(check); k346OwnWriterRetention(check)
     k346StartupCacheChecks(check)
     k346SettingsHeightCheck(check)
