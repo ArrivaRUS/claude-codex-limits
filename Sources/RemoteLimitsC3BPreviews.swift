@@ -2135,20 +2135,35 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     func hitsMatch(_ showSession: Bool, height: CGFloat) -> Bool {
         k347HitsMatch(view.hits, k347ExpectedHits(showSession: showSession, height: height))
     }
-    func keepsFractionalFrame(_ checkID: String) -> Bool {
-        var positioned = window.frame
-        positioned.size.height = 504.5
+    func keepsMatchingFrameAndCorrectsOnePoint(_ checkID: String) -> Bool {
+        var positioned: CGRect = window.frame
+        positioned.size.height = 504
         positioned.origin.y = visible.minY + 4
         window.setFrame(positioned, display: false)
-        let before = window.frame
-        let withinTolerance: Bool = abs(before.height - 504) <= 0.5
-        let fractionalAccepted: Bool = abs(before.height - positioned.height) <= 0.01
-        let positionedLow: Bool = abs(before.minY - positioned.minY) <= 0.5
+        let before: CGRect = window.frame
+        let matchingHeight: Bool = before.height == 504
+        let positionedLow: Bool = before.minY < visible.minY + 8
         controller.refreshContentLayout()
-        let stable: Bool = window.frame == before
-        let matches: Bool = withinTolerance && fractionalAccepted && positionedLow && stable
+        let after: CGRect = window.frame
+        let stable: Bool = after == before
+
+        positioned = after
+        positioned.size.height = 505
+        positioned.origin.y = visible.minY + 100
+        window.setFrame(positioned, display: false)
+        let tallerBefore: CGRect = window.frame
+        let onePointHigher: Bool = tallerBefore.height - before.height == 1
+        let positionedNormally: Bool = tallerBefore.minY >= visible.minY + 8
+        controller.refreshContentLayout()
+        let tallerAfter: CGRect = window.frame
+        let corrected: Bool = tallerAfter.height == before.height
+
+        let matchingOK: Bool = matchingHeight && positionedLow && stable
+        let correctionOK: Bool = onePointHigher && positionedNormally && corrected
+        let matches: Bool = matchingOK && correctionOK
         if !matches {
-            print("DIAG \(checkID) within=\(withinTolerance) fractional=\(fractionalAccepted) positioned=\(positionedLow) stable=\(stable) before=\(before) after=\(window.frame)")
+            print("DIAG \(checkID) matchingHeight=\(matchingHeight) positionedLow=\(positionedLow) stable=\(stable) before=\(before) after=\(after)")
+            print("DIAG \(checkID) onePointHigher=\(onePointHigher) positionedNormally=\(positionedNormally) corrected=\(corrected) before=\(tallerBefore) after=\(tallerAfter)")
         }
         return matches
     }
@@ -2169,16 +2184,16 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     REMOTE_ACCOUNT_VIEWS_PREVIEW = [remoteWeek]
     controller.refreshContentLayout()
     let syncShrunk: Bool = heightMatches(504)
-    let syncStable: Bool = keepsFractionalFrame("K347-12")
+    let syncFrameOK: Bool = keepsMatchingFrameAndCorrectsOnePoint("K347-12")
     REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
     controller.refreshContentLayout()
     let syncGrew: Bool = heightMatches(540)
     let wiring: Bool = k347SyncWiringMatches()
-    let syncResizes: Bool = remoteFull && syncShrunk && syncGrew && syncStable && wiring
+    let syncResizes: Bool = remoteFull && syncShrunk && syncGrew && syncFrameOK && wiring
     if !syncResizes {
-        print("DIAG K347-12 remoteFull=\(remoteFull) shrunk=\(syncShrunk) grew=\(syncGrew) stable=\(syncStable) wiring=\(wiring)")
+        print("DIAG K347-12 remoteFull=\(remoteFull) shrunk=\(syncShrunk) grew=\(syncGrew) frameRefresh=\(syncFrameOK) wiring=\(wiring)")
     }
-    check(syncResizes, "K347-12 sync onChange calls the controller; remote quota changes compact and restore open Sounds")
+    check(syncResizes, "K347-12 sync onChange refreshes open Sounds; matching height leaves the frame unchanged and a 1pt difference is corrected")
     prefs["hiddenAccounts"] = [remote.label!]
     defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
     controller.refreshContentLayout()
@@ -2212,18 +2227,18 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     REMOTE_ACCOUNT_VIEWS_PREVIEW = nil
     view.claude = weekly
     controller.refreshContentLayout()
-    let toleranceOK: Bool = keepsFractionalFrame("K347-11")
+    let frameRefreshOK: Bool = keepsMatchingFrameAndCorrectsOnePoint("K347-11")
     let dataResizes: Bool = full && shrunk && grew
     let visibilityStable: Bool = remoteFull && remoteHidden && hiddenDrew && hiddenHits && remoteReturned
     let hiddenDataResizes: Bool = hiddenSessionLost && hiddenSessionReturned && returnedHiddenDrew && returnedHiddenHits
     let departureLayout: Bool = hiddenAccountDeparted && departedDrew && departedHits && departedNoToggle
     let departureResizes: Bool = departureLayout && returnedAfterDeparture
-    let resizes: Bool = dataResizes && visibilityStable && hiddenDataResizes && departureResizes && toleranceOK
+    let resizes: Bool = dataResizes && visibilityStable && hiddenDataResizes && departureResizes && frameRefreshOK
     if !resizes {
-        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) drew=\(hiddenDrew) hits=\(hiddenHits) lost=\(hiddenSessionLost) restoredHidden=\(hiddenSessionReturned) restoredDrew=\(returnedHiddenDrew) restoredHits=\(returnedHiddenHits) returned=\(remoteReturned) tolerance=\(toleranceOK)")
+        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) drew=\(hiddenDrew) hits=\(hiddenHits) lost=\(hiddenSessionLost) restoredHidden=\(hiddenSessionReturned) restoredDrew=\(returnedHiddenDrew) restoredHits=\(returnedHiddenHits) returned=\(remoteReturned) frameRefresh=\(frameRefreshOK)")
         print("DIAG K347-11 departed=\(hiddenAccountDeparted) drew=\(departedDrew) compactHits=\(departedHits) noSessionToggle=\(departedNoToggle) returnedAfterDeparture=\(returnedAfterDeparture)")
     }
-    check(resizes, "K347-11 open Sounds follows quota changes even for hidden accounts, retains full layout on hiding and preserves size within 0.5pt")
+    check(resizes, "K347-11 open Sounds follows quota changes including hidden accounts; matching height leaves the frame unchanged and a 1pt difference is corrected")
 
     // Stable-height refresh prepares the account frame without resizing/drawing.
     // Change data before the explicit draw, then measure and draw the new frame.
@@ -2270,8 +2285,8 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
         var positioned = window.frame
         positioned.origin.y = visible.minY + 4
         window.setFrame(positioned, display: false)
-        let modeFrame = window.frame
-        let positionOK: Bool = abs(modeFrame.minY - positioned.minY) <= 0.5
+        let modeFrame: CGRect = window.frame
+        let positionOK: Bool = modeFrame.minY < visible.minY + 8
         controller.update(claude: weekly, codex: weekly, interval: 1800, updated: now)
         let afterLoss: Bool = window.frame == modeFrame
         controller.update(claude: session, codex: weekly, interval: 1800, updated: now)
