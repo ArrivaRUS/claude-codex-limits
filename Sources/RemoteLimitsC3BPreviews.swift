@@ -2188,12 +2188,23 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     REMOTE_ACCOUNT_VIEWS_PREVIEW = [remoteWeek]
     controller.refreshContentLayout()
     let hiddenSessionLost: Bool = heightMatches(504)
-    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
-    controller.refreshContentLayout()
-    let hiddenAccountDeparted: Bool = heightMatches(504)
     REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
     controller.refreshContentLayout()
     let hiddenSessionReturned: Bool = heightMatches(540)
+    let returnedHiddenDrew: Bool = drawFixture()
+    let returnedHiddenHits: Bool = hitsMatch(true, height: 540)
+
+    // Departure must shrink a full page, rather than preserve a compact one.
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
+    controller.refreshContentLayout()
+    let hiddenAccountDeparted: Bool = heightMatches(504)
+    let departedDrew: Bool = drawFixture()
+    let departedHits: Bool = hitsMatch(false, height: 504)
+    let departedToggle: Bool = view.hits.contains { (hit: Hit) -> Bool in hit.id == "toggle:sound5h" }
+    let departedNoToggle: Bool = !departedToggle
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [remote]
+    controller.refreshContentLayout()
+    let returnedAfterDeparture: Bool = heightMatches(540)
     prefs["hiddenAccounts"] = [String]()
     defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
     controller.refreshContentLayout()
@@ -2204,10 +2215,13 @@ private func k347OpenSoundsChecks(_ check: (Bool, String) -> Void) {
     let toleranceOK: Bool = keepsFractionalFrame("K347-11")
     let dataResizes: Bool = full && shrunk && grew
     let visibilityStable: Bool = remoteFull && remoteHidden && hiddenDrew && hiddenHits && remoteReturned
-    let hiddenDataResizes: Bool = hiddenSessionLost && hiddenAccountDeparted && hiddenSessionReturned
-    let resizes: Bool = dataResizes && visibilityStable && hiddenDataResizes && toleranceOK
+    let hiddenDataResizes: Bool = hiddenSessionLost && hiddenSessionReturned && returnedHiddenDrew && returnedHiddenHits
+    let departureLayout: Bool = hiddenAccountDeparted && departedDrew && departedHits && departedNoToggle
+    let departureResizes: Bool = departureLayout && returnedAfterDeparture
+    let resizes: Bool = dataResizes && visibilityStable && hiddenDataResizes && departureResizes && toleranceOK
     if !resizes {
-        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) drew=\(hiddenDrew) hits=\(hiddenHits) lost=\(hiddenSessionLost) departed=\(hiddenAccountDeparted) restoredHidden=\(hiddenSessionReturned) returned=\(remoteReturned) tolerance=\(toleranceOK)")
+        print("DIAG K347-11 full=\(full) shrunk=\(shrunk) grew=\(grew) remoteFull=\(remoteFull) hidden=\(remoteHidden) drew=\(hiddenDrew) hits=\(hiddenHits) lost=\(hiddenSessionLost) restoredHidden=\(hiddenSessionReturned) restoredDrew=\(returnedHiddenDrew) restoredHits=\(returnedHiddenHits) returned=\(remoteReturned) tolerance=\(toleranceOK)")
+        print("DIAG K347-11 departed=\(hiddenAccountDeparted) drew=\(departedDrew) compactHits=\(departedHits) noSessionToggle=\(departedNoToggle) returnedAfterDeparture=\(returnedAfterDeparture)")
     }
     check(resizes, "K347-11 open Sounds follows quota changes even for hidden accounts, retains full layout on hiding and preserves size within 0.5pt")
 

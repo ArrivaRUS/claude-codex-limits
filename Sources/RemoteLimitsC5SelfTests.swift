@@ -2491,7 +2491,7 @@ private func k346ClaudeSessions(_ check: C5Check) {
     k346WeeklyPanelHeightCheck(check)
 }
 
-// 3.4.7-A: sound controls follow all accounts, including hidden and gist-only accounts.
+// 3.4.7-A: visible session rows and genuine windows in hidden accounts keep Sounds controls.
 private func k347GistVisibilityChecks(_ check: C5Check, cache: SyncRemoteCache, weekly: LimitData, label: String) {
     let empty = LimitData(present: false)
     let sync = ReaderSyncState(phase: .on, lastReadOkAt: C5_NOW)
@@ -2542,8 +2542,88 @@ private func k347GistVisibilityChecks(_ check: C5Check, cache: SyncRemoteCache, 
     let hiddenMatches: Bool = hiddenRule && hiddenHeight
     let departedMatches: Bool = onlyWeekRemains && departedRule && departedHeight
     let returnedMatches: Bool = returnedHiddenRule && returnedHiddenHeight && restoredRule && restoredHeight
-    check(visibilityMatches && hiddenMatches && departedMatches && returnedMatches,
-          "K347-03 hiding keeps Sounds full; departure of the sole session account compacts it until the account returns")
+    // The same hidden gist account can be signed out without any snapshot.
+    // Claude's placeholder then counts only if that card is visible.
+    let stamp = ISO8601DateFormatter().string(from: C5_NOW)
+    let signedOutAccount: [String: Any] = ["product": "claude", "label": label, "status": "signed_out"]
+    let signedOutFile: [String: Any] = ["schema": 1,
+        "machine": ["id": "k347-vps", "name": "vps", "os": "Linux"],
+        "updated": stamp, "lastSeenAt": stamp, "accounts": [signedOutAccount]]
+    guard let bytes = try? JSONSerialization.data(withJSONObject: signedOutFile) else {
+        print("DIAG K347-03 signedOutFixtureJSON=false")
+        check(false, "K347-03 signed-out gist fixture unavailable")
+        return
+    }
+    var signedOutCache = mergeV11(["machine-k347-vps.json": String(decoding: bytes, as: UTF8.self)],
+        excluding: "k347-mac", now: C5_NOW)
+    signedOutCache.labelKey = cache.labelKey
+    var weeklyOnly = weekly
+    weeklyOnly.scoped = nil
+    let signedOutHidden = frame(weeklyOnly, ids: ownIDs, hidden: [label], remote: signedOutCache)
+    let signedOutVisible = frame(weeklyOnly, ids: ownIDs, hidden: [], remote: signedOutCache)
+    let record = signedOutCache.accounts?.first
+    let signedOutStatus: Bool = record?.status == "signed_out"
+    let noAsOf: Bool = record?.asOf == nil
+    let noWindows: Bool = record?.windows == nil
+    let noSnapshot: Bool = noAsOf && noWindows
+    let placeholder = signedOutHidden.allViews.first { (view: AccountView) -> Bool in view.label == label }
+    let placeholderMatches: Bool = placeholder.map { (view: AccountView) -> Bool in
+        let isClaude: Bool = view.product == "claude"
+        let isRemote: Bool = !view.isLocal
+        let remoteClaude: Bool = isClaude && isRemote
+        let noReading: Bool = !quotaHasReadings(view.data)
+        let noWindow: Bool = !view.data.hasSessionWindow
+        let placeholderRow: Bool = limitShowsSessionRow(product: view.product, data: view.data)
+        return remoteClaude && noReading && noWindow && placeholderRow
+    } == true
+    let allAccountsRetained: Bool = signedOutHidden.allViews.count == 2
+    let hiddenPlaceholderAbsent: Bool = !signedOutHidden.visibleViews.contains { (view: AccountView) -> Bool in
+        view.label == label
+    }
+    let visibleWeekOnly: Bool = signedOutHidden.visibleViews.first.map { (view: AccountView) -> Bool in
+        let weekPresent: Bool = view.data.weekly != nil
+        let sessionAbsent: Bool = !view.data.hasSessionWindow
+        let modelAbsent: Bool = view.data.scoped == nil
+        return weekPresent && sessionAbsent && modelAbsent
+    } == true
+    let singleVisible: Bool = signedOutHidden.visibleViews.count == 1
+    let onlyWeekCard: Bool = singleVisible && visibleWeekOnly
+    let bothVisible: Bool = signedOutVisible.visibleViews.count == 2
+    let visiblePlaceholderPresent: Bool = signedOutVisible.visibleViews.contains { (view: AccountView) -> Bool in
+        view.label == label
+    }
+    let visibleMembership: Bool = bothVisible && visiblePlaceholderPresent
+    let hiddenPlaceholderRule: Bool = !soundsShowSessionControls(frame: signedOutHidden)
+    let hiddenPlaceholderHeight: Bool = soundsPageHeight(frame: signedOutHidden) == 504
+    let visiblePlaceholderRule: Bool = soundsShowSessionControls(frame: signedOutVisible)
+    let visiblePlaceholderHeight: Bool = soundsPageHeight(frame: signedOutVisible) == 540
+
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    var prefs = saved
+    prefs["lang"] = "ru"
+    prefs["sound5h"] = true
+    prefs["sound7d"] = true
+    prefs["reachedOn"] = false
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    let hiddenSummary = soundsSummary(frame: signedOutHidden)
+    let visibleSummary = soundsSummary(frame: signedOutVisible)
+    let hiddenSummaryMatches: Bool = hiddenSummary == "сброс недели"
+    let visibleSummaryMatches: Bool = visibleSummary == "сброс 5 ч и недели"
+    let recordMatches: Bool = signedOutStatus && noSnapshot && placeholderMatches
+    let membershipMatches: Bool = allAccountsRetained && hiddenPlaceholderAbsent && onlyWeekCard && visibleMembership
+    let hiddenPlaceholderMatches: Bool = hiddenPlaceholderRule && hiddenPlaceholderHeight && hiddenSummaryMatches
+    let visiblePlaceholderMatches: Bool = visiblePlaceholderRule && visiblePlaceholderHeight && visibleSummaryMatches
+    let realWindowMatches: Bool = visibilityMatches && hiddenMatches && departedMatches && returnedMatches
+    let placeholderScenarioMatches: Bool = recordMatches && membershipMatches
+        && hiddenPlaceholderMatches && visiblePlaceholderMatches
+    let matches: Bool = realWindowMatches && placeholderScenarioMatches
+    if !matches {
+        print("DIAG K347-03 realWindow=\(realWindowMatches) status=\(signedOutStatus) noSnapshot=\(noSnapshot) placeholder=\(placeholderMatches) allRetained=\(allAccountsRetained) hiddenAbsent=\(hiddenPlaceholderAbsent) onlyWeek=\(onlyWeekCard) bothVisible=\(bothVisible) visiblePresent=\(visiblePlaceholderPresent)")
+        print("DIAG K347-03 hiddenRuleFalse=\(hiddenPlaceholderRule) hiddenHeight504=\(hiddenPlaceholderHeight) hiddenSummary=\(hiddenSummary) visibleRuleTrue=\(visiblePlaceholderRule) visibleHeight540=\(visiblePlaceholderHeight) visibleSummary=\(visibleSummary)")
+    }
+    check(matches, "K347-03 hidden real windows keep Sounds full, departure compacts it, and Claude's signed-out placeholder counts only when visible")
 }
 
 private func k347SoundModelChecks(_ check: C5Check) {

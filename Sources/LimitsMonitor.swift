@@ -4851,11 +4851,16 @@ func setAboutCap() -> CGFloat { accountSettingsLayout().aboutCap }
 /// On the sounds screen the first caption sits where «ОБЩИЕ» sits in Settings.
 func setCap1() -> CGFloat { 50 }
 
-/// Keep controls visible while any account (including hidden ones) shows a 5-hour window, since hidden accounts also chime.
+/// Visible session rows count even when they are placeholders.
+/// Hidden accounts can still chime, so count them only if they report a 5-hour window.
 func soundsShowSessionControls(frame: RemoteAccountFrame) -> Bool {
-    for view in frame.allViews {
+    for view in frame.visibleViews {
         let showsSession: Bool = limitShowsSessionRow(product: view.product, data: view.data)
         if showsSession { return true }
+    }
+    for view in frame.allViews {
+        let hasWindow: Bool = view.data.hasSessionWindow
+        if hasWindow { return true }
     }
     return false
 }
