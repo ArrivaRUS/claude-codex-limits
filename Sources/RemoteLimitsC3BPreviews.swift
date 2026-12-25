@@ -2370,6 +2370,739 @@ private func renderK347SoundsPreviews(previewDir: URL, check: (Bool, String) -> 
     render("k347-settings-with-session-ru.png", language: "ru", showSession: true, soundsPage: false)
 }
 
+// 3.4.8, part 1: the panel picture on the clipboard. Every check uses a uniquely
+// named pasteboard and synthetic accounts; NSPasteboard.general is never touched.
+// Never call copyPanelSnapshot() here without its argument, and never click the
+// "snapshot" hit: both write to the owner's clipboard.
+private struct K348Pixels {
+    let width: Int
+    let height: Int
+    let bytes: [UInt8]   // tightly packed RGBA, the top row first
+
+    func alpha(_ x: Int, _ y: Int) -> Int {
+        let insideX: Bool = x >= 0 && x < width
+        let insideY: Bool = y >= 0 && y < height
+        guard insideX, insideY else { return -1 }
+        let offset: Int = (y * width + x) * 4 + 3
+        return Int(bytes[offset])
+    }
+    func same(as other: K348Pixels) -> Bool {
+        let sameWidth: Bool = width == other.width
+        let sameHeight: Bool = height == other.height
+        guard sameWidth, sameHeight else { return false }
+        return bytes == other.bytes
+    }
+}
+
+private struct K348Inputs {
+    var interval: TimeInterval = 3600
+    var updated: Date? = C3_PREVIEW_NOW
+    var about = AboutState()
+    var autoIntervals: [String: TimeInterval] = ["claude": 900, "codex": 14400]
+}
+
+private func k348Context(_ width: Int, _ height: Int) -> CGContext? {
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    let alphaInfo: UInt32 = CGImageAlphaInfo.premultipliedLast.rawValue
+    return CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                     bytesPerRow: width * 4, space: space, bitmapInfo: alphaInfo)
+}
+
+private func k348Pixels(_ image: CGImage?) -> K348Pixels? {
+    guard let image = image, let ctx = k348Context(image.width, image.height) else { return nil }
+    let width: Int = image.width
+    let height: Int = image.height
+    ctx.setBlendMode(.copy)
+    ctx.interpolationQuality = .none
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+    return withExtendedLifetime(ctx) { () -> K348Pixels? in
+        guard let data = ctx.data else { return nil }
+        let count: Int = width * height * 4
+        let start = data.assumingMemoryBound(to: UInt8.self)
+        let bytes: [UInt8] = Array(UnsafeBufferPointer(start: start, count: count))
+        return K348Pixels(width: width, height: height, bytes: bytes)
+    }
+}
+
+/// Both corners of one horizontal edge are clear; points just inside the panel are opaque.
+private func k348EdgeIsCut(_ pixels: K348Pixels, bottom: Bool, checkID: String) -> Bool {
+    func row(_ distance: Int) -> Int { bottom ? pixels.height - 1 - distance : distance }
+    var largestCornerAlpha: Int = 0
+    for distance in 0..<4 {
+        for x in 0..<4 {
+            let left: Int = pixels.alpha(x, row(distance))
+            let right: Int = pixels.alpha(pixels.width - 1 - x, row(distance))
+            // -1 means a missing pixel: it must fail the check as well.
+            largestCornerAlpha = max(largestCornerAlpha, abs(left), abs(right))
+        }
+    }
+    let clear: Bool = largestCornerAlpha == 0
+    let middle: Int = pixels.alpha(pixels.width / 2, row(6))
+    let nearLeft: Int = pixels.alpha(48, row(48))
+    let nearRight: Int = pixels.alpha(pixels.width - 49, row(48))
+    let middleOpaque: Bool = middle == 255
+    let nearLeftOpaque: Bool = nearLeft == 255
+    let nearRightOpaque: Bool = nearRight == 255
+    let opaque: Bool = middleOpaque && nearLeftOpaque && nearRightOpaque
+    let matches: Bool = clear && opaque
+    if !matches {
+        print("DIAG \(checkID) bottom=\(bottom) cornerAlpha=\(largestCornerAlpha) middle=\(middle) left=\(nearLeft) right=\(nearRight) size=\(pixels.width)x\(pixels.height)")
+    }
+    return matches
+}
+
+private func k348Pasteboard() -> NSPasteboard {
+    NSPasteboard(name: NSPasteboard.Name("ccl-k348-" + UUID().uuidString))
+}
+
+/// One pasteboard item, PNG and TIFF, both at 144 dpi; the PNG decodes to the same size with clear corners.
+private func k348PasteboardHoldsPicture(_ pasteboard: NSPasteboard, width: Int, height: Int, checkID: String) -> Bool {
+    let items: [NSPasteboardItem] = pasteboard.pasteboardItems ?? []
+    let types: [NSPasteboard.PasteboardType] = items.first?.types ?? []
+    let oneItem: Bool = items.count == 1
+    let hasPNG: Bool = types.contains(.png)
+    let hasTIFF: Bool = types.contains(.tiff)
+    let oldTextGone: Bool = pasteboard.string(forType: .string) == nil
+    guard let item = items.first,
+          let png = item.data(forType: .png), let tiff = item.data(forType: .tiff),
+          let pngRep = NSBitmapImageRep(data: png), let tiffRep = NSBitmapImageRep(data: tiff),
+          let pixels = k348Pixels(pngRep.cgImage) else {
+        let typeNames: [String] = types.map { (kind: NSPasteboard.PasteboardType) -> String in kind.rawValue }
+        print("DIAG \(checkID) items=\(items.count) types=\(typeNames) undecodable")
+        return false
+    }
+    let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47]
+    let isPNG: Bool = Array(png.prefix(4)) == signature
+    let pngPixels: Bool = pngRep.pixelsWide == width && pngRep.pixelsHigh == height
+    let tiffPixels: Bool = tiffRep.pixelsWide == width && tiffRep.pixelsHigh == height
+    // PNG stores whole pixels per metre, so its point size is not exact.
+    let pointWidth: CGFloat = CGFloat(width) / 2
+    let pointHeight: CGFloat = CGFloat(height) / 2
+    let pngWidth: Bool = abs(pngRep.size.width - pointWidth) <= 0.25
+    let pngHeight: Bool = abs(pngRep.size.height - pointHeight) <= 0.25
+    let tiffWidth: Bool = abs(tiffRep.size.width - pointWidth) <= 0.25
+    let tiffHeight: Bool = abs(tiffRep.size.height - pointHeight) <= 0.25
+    let topCut: Bool = k348EdgeIsCut(pixels, bottom: false, checkID: checkID)
+    let bottomCut: Bool = k348EdgeIsCut(pixels, bottom: true, checkID: checkID)
+    let contents: Bool = oneItem && hasPNG && hasTIFF && oldTextGone && isPNG
+    let sizes: Bool = pngPixels && tiffPixels
+    let points: Bool = pngWidth && pngHeight && tiffWidth && tiffHeight
+    let corners: Bool = topCut && bottomCut
+    let matches: Bool = contents && sizes && points && corners
+    if !matches {
+        print("DIAG \(checkID) oneItem=\(oneItem) png=\(hasPNG) tiff=\(hasTIFF) oldTextGone=\(oldTextGone) signature=\(isPNG) pngPixels=\(pngPixels) tiffPixels=\(tiffPixels)")
+        print("DIAG \(checkID) pixels=\(width)x\(height) pngSize=\(pngRep.size) tiffSize=\(tiffRep.size) topCut=\(topCut) bottomCut=\(bottomCut)")
+    }
+    return matches
+}
+
+private func k348Preferences(_ saved: [String: Any], language: String, advanced: Bool, auto: Bool = false) -> [String: Any] {
+    var prefs = saved
+    prefs["lang"] = language
+    prefs["advanced"] = advanced
+    prefs["autoPoll"] = auto
+    prefs["advHistExpanded"] = false
+    prefs["advHistProduct"] = "claude"
+    prefs["monitor_claude"] = true
+    prefs["monitor_codex"] = true
+    prefs["hiddenAccounts"] = [String]()
+    prefs["menuAccount"] = [String: String]()
+    prefs["interval"] = 1800
+    prefs["accountSubscriptionUSD"] = [String: Double]()
+    prefs["productSubscriptionUSD"] = [String: Double]()
+    return prefs
+}
+
+/// Claude from another computer and Codex from this one: the footer has a local product to select.
+private func k348Pair() -> [AccountView] {
+    var claude = c3PreviewView(product: "claude", machines: ["vps"])
+    claude.caption = ""
+    claude.data.resetCredits = 2
+    var codex = c3PreviewView(product: "codex", identity: 2, machines: ["mac"])
+    codex.isLocal = true
+    codex.caption = ""
+    codex.data.source = nil
+    codex.data.resetCredits = 1
+    return [claude, codex]
+}
+
+/// Four accounts: a second row of cards in Simple and four cards in Advanced.
+private func k348Tall() -> [AccountView] {
+    var views: [AccountView] = k348Pair()
+    views.append(c3PreviewView(product: "claude", identity: 3, machines: ["vps-2"]))
+    views.append(c3PreviewView(product: "codex", identity: 4, machines: ["vps-2"]))
+    return views
+}
+
+private func k348Frame(_ views: [AccountView], now: Date, language: String) -> RemoteAccountFrame {
+    let sync = ReaderSyncState(phase: .on, lastReadOkAt: now)
+    var frame = RemoteAccountFrame(now: now, sync: sync, allViews: views, visibleViews: views, displayedViews: views)
+    frame.subscriptions = historySubscriptions(views: views, index: historyPreviewIndex(views), now: now, language: language)
+    return frame
+}
+
+private func k348Height(_ frame: RemoteAccountFrame, advanced: Bool) -> CGFloat {
+    let empty = LimitData(present: false)
+    return withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> CGFloat in
+        advanced ? advancedHeight(empty, empty) : panelMainHeight(empty, empty)
+    }
+}
+
+/// The control picture: the panel renderer called directly, without the snapshot code.
+private func k348Reference(_ frame: RemoteAccountFrame, advanced: Bool, inputs: K348Inputs) -> K348Pixels? {
+    let empty = LimitData(present: false)
+    let height: CGFloat = k348Height(frame, advanced: advanced)
+    guard height.isFinite, height > 0 else { return nil }
+    return withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> K348Pixels? in
+        let pixelHeight: Int = Int(ceil(height * 2))
+        guard let ctx = k348Context(720, pixelHeight) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(pixelHeight) - height * 2)
+        ctx.scaleBy(x: 2, y: 2)
+        let size = CGSize(width: PANEL_W, height: height)
+        if advanced {
+            _ = drawAdvanced(ctx, size: size, claude: empty, codex: empty, interval: inputs.interval,
+                             updated: inputs.updated, about: inputs.about, autoIntervals: inputs.autoIntervals)
+        } else {
+            _ = drawPanel(ctx, size: size, claude: empty, codex: empty, interval: inputs.interval,
+                          updated: inputs.updated, about: inputs.about, autoIntervals: inputs.autoIntervals)
+        }
+        return k348Pixels(ctx.makeImage())
+    }
+}
+
+private func k348Render(_ frame: RemoteAccountFrame, inputs: K348Inputs) -> CGImage? {
+    let empty = LimitData(present: false)
+    return renderPanelSnapshot(claude: empty, codex: empty, interval: inputs.interval, updated: inputs.updated,
+                               about: inputs.about, autoIntervals: inputs.autoIntervals, frame: frame)
+}
+
+/// The surrounding scene fixes the time zone and isolates history.
+private func k348Snapshot(_ frame: RemoteAccountFrame, inputs: K348Inputs) -> CGImage? {
+    withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> CGImage? in
+        k348Render(frame, inputs: inputs)
+    }
+}
+
+/// The body of a product function without comments and whitespace.
+private func k348ProductBody(_ signature: String, end: String) -> String? {
+    guard let source = k347ProductSource(),
+          let start = source.range(of: signature),
+          let stop = source.range(of: end, range: start.upperBound..<source.endIndex) else { return nil }
+    let lines: [String] = String(source[start.upperBound..<stop.lowerBound]).components(separatedBy: "\n")
+    let code: [String] = lines.map { (line: String) -> String in
+        guard let comment = line.range(of: "//") else { return line }
+        return String(line[..<comment.lowerBound])
+    }
+    let text: String = code.joined(separator: "")
+    let compact: String = text.filter { (character: Character) -> Bool in !character.isWhitespace }
+    return compact
+}
+
+private func k348RasterChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 snapshot raster")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    let pair = k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: "ru")
+    let inputs = K348Inputs()
+
+    for advanced in [false, true] {
+        let mode: String = advanced ? "Advanced" : "Simple"
+        defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: advanced), forName: UserDefaults.argumentDomain)
+        let height: CGFloat = k348Height(pair, advanced: advanced)
+        let expectedHeight: Int = Int(ceil(height * 2))
+        let image: CGImage? = k348Snapshot(pair, inputs: inputs)
+        let spaceName: CFString? = image?.colorSpace?.name
+        let actualSpace: String = (spaceName as String?) ?? "none"
+        let expectedSpace: String = CGColorSpace.sRGB as String
+        let widthOK: Bool = image?.width == 720
+        let heightOK: Bool = image?.height == expectedHeight
+        let spaceOK: Bool = actualSpace == expectedSpace
+        let depthOK: Bool = image?.bitsPerComponent == 8
+        let alphaOK: Bool = image?.alphaInfo == .premultipliedLast
+        let sizeOK: Bool = widthOK && heightOK
+        let formatOK: Bool = spaceOK && depthOK && alphaOK
+        if !sizeOK || !formatOK {
+            print("DIAG K348-01 \(mode) image=\(image != nil) width=\(image?.width ?? -1) height=\(image?.height ?? -1) expected=\(expectedHeight) space=\(actualSpace) depth=\(depthOK) alpha=\(alphaOK)")
+        }
+        check(sizeOK && formatOK, "K348-01 \(mode): the picture is 720px by twice the panel height, 8-bit sRGB with premultiplied alpha")
+
+        var topCut: Bool = false
+        var bottomCut: Bool = false
+        var edgesOK: Bool = false
+        if let pixels = k348Pixels(image) {
+            topCut = k348EdgeIsCut(pixels, bottom: false, checkID: "K348-02 " + mode)
+            bottomCut = k348EdgeIsCut(pixels, bottom: true, checkID: "K348-02 " + mode)
+            // The hairline border alone covers the outermost half-point row at each
+            // edge. A shift of a single pixel makes that row clear or opaque.
+            let middle: Int = pixels.width / 2
+            let firstRow: Int = pixels.alpha(middle, 0)
+            let thirdRow: Int = pixels.alpha(middle, 2)
+            let lastRow: Int = pixels.alpha(middle, pixels.height - 1)
+            let nearLastRow: Int = pixels.alpha(middle, pixels.height - 3)
+            let firstIsBorder: Bool = firstRow > 0 && firstRow < 255
+            let lastIsBorder: Bool = lastRow > 0 && lastRow < 255
+            let wholePixels: Bool = height * 2 == ceil(height * 2)
+            let bottomOK: Bool = wholePixels ? lastIsBorder : lastRow < 255
+            let insideOK: Bool = thirdRow == 255 && nearLastRow == 255
+            edgesOK = firstIsBorder && bottomOK && insideOK
+            if !edgesOK {
+                print("DIAG K348-03 \(mode) height=\(height) first=\(firstRow) third=\(thirdRow) nearLast=\(nearLastRow) last=\(lastRow)")
+            }
+        } else { print("DIAG K348-02 \(mode) pixels unavailable") }
+        check(topCut, "K348-02 \(mode): both top corners are transparent and the panel inside them is opaque")
+        check(bottomCut, "K348-02 \(mode): both bottom corners are transparent and the panel inside them is opaque")
+        check(edgesOK, "K348-03 \(mode): the panel starts at the first pixel row and ends at the last one")
+    }
+
+    // Every row height of the current layout is a whole number of points, so no
+    // account data can produce a fractional pixel. Inspect the drawing code instead.
+    var shiftedUp: Bool = false
+    if let body = k348ProductBody("func renderPanelSnapshot(", end: "\n}\n") {
+        let roundedUp: Bool = body.contains("letpixelHeight:Int=Int(ceil(size.height*scale))")
+        let spareDefined: Bool = body.contains("letspare:CGFloat=CGFloat(pixelHeight)-size.height*scale")
+        let shift = body.range(of: "ctx.translateBy(x:0,y:spare)")
+        let scaling = body.range(of: "ctx.scaleBy(x:scale,y:scale)")
+        var ordered: Bool = false
+        if let shift = shift, let scaling = scaling { ordered = shift.upperBound <= scaling.lowerBound }
+        let shifts: Int = body.components(separatedBy: "translateBy(").count - 1
+        let oneShift: Bool = shifts == 1
+        shiftedUp = roundedUp && spareDefined && ordered && oneShift
+        if !shiftedUp {
+            print("DIAG K348-03 source roundedUp=\(roundedUp) spare=\(spareDefined) ordered=\(ordered) shifts=\(shifts)")
+        }
+    } else { print("DIAG K348-03 source unavailable") }
+    check(shiftedUp, "K348-03 source: a fractional height is rounded up and the spare part of a pixel stays below the panel")
+}
+
+private func k348FrameChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 snapshot frame and renderer")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    defer {
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    let empty = LimitData(present: false)
+    func visibleKeys() -> [String] {
+        displayAccountViews(empty, empty).map { (view: AccountView) -> String in view.historyKey }
+    }
+    let markerView: AccountView = c3PreviewView(product: "claude", identity: 9, machines: ["marker"])
+    let markerKeys: [String] = [markerView.historyKey]
+    let outer = k348Frame([markerView], now: C3_PREVIEW_NOW.addingTimeInterval(-3600), language: "ru")
+    let passed = k348Frame(k348Tall(), now: C3_PREVIEW_NOW, language: "ru")
+    let inputs = K348Inputs()
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: false), forName: UserDefaults.argumentDomain)
+
+    // REMOTE_ACCOUNT_FRAME is private. Its clock and accounts are visible through
+    // remoteRenderNow() and displayAccountViews(); without a frame they return the
+    // current time and the preview accounts.
+    let expected: K348Pixels? = k348Reference(passed, advanced: false, inputs: inputs)
+    let outerPicture: K348Pixels? = k348Reference(outer, advanced: false, inputs: inputs)
+    var insideNow: Date? = nil
+    var insideKeys: [String] = []
+    let nested: CGImage? = withRemoteRenderScene(frame: outer, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> CGImage? in
+        let result: CGImage? = k348Render(passed, inputs: inputs)
+        insideNow = remoteRenderNow()
+        insideKeys = visibleKeys()
+        return result
+    }
+    var drewPassed: Bool = false
+    var framesDiffer: Bool = false
+    if let actual = k348Pixels(nested), let expected = expected, let outerPicture = outerPicture {
+        drewPassed = actual.same(as: expected)
+        framesDiffer = !expected.same(as: outerPicture)
+    }
+    let clockKept: Bool = insideNow == outer.now
+    let accountsKept: Bool = insideKeys == markerKeys
+    let nestedOK: Bool = drewPassed && framesDiffer && clockKept && accountsKept
+    if !nestedOK {
+        print("DIAG K348-05 nested drewPassed=\(drewPassed) framesDiffer=\(framesDiffer) clockKept=\(clockKept) accountsKept=\(accountsKept) keys=\(insideKeys)")
+    }
+    check(nestedOK, "K348-05 the picture shows the passed frame; the frame that was current before the call is back after it")
+
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = [markerView]
+    func noFrame() -> Bool {
+        let offset: TimeInterval = abs(remoteRenderNow().timeIntervalSinceNow)
+        let liveClock: Bool = offset < 60
+        let liveAccounts: Bool = visibleKeys() == markerKeys
+        return liveClock && liveAccounts
+    }
+    let emptyBefore: Bool = noFrame()
+    let alone: CGImage? = k348Render(passed, inputs: inputs)
+    let emptyAfter: Bool = noFrame()
+    let passedRows: Int = Int(ceil(k348Height(passed, advanced: false) * 2))
+    let outerRows: Int = Int(ceil(k348Height(outer, advanced: false) * 2))
+    let aloneRows: Bool = alone?.height == passedRows
+    let rowsDiffer: Bool = passedRows != outerRows
+    let aloneOK: Bool = emptyBefore && emptyAfter && aloneRows && rowsDiffer
+    if !aloneOK {
+        print("DIAG K348-05 nil before=\(emptyBefore) after=\(emptyAfter) height=\(alone?.height ?? -1) passed=\(passedRows) marker=\(outerRows)")
+    }
+    check(aloneOK, "K348-05 without a current frame the picture still uses the passed one and leaves no frame behind")
+
+    let pair = k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: "ru")
+    var detailed = K348Inputs()
+    detailed.about.availVersion = "9.9.9"
+    for advanced in [false, true] {
+        let mode: String = advanced ? "Advanced" : "Simple"
+        let renderer: String = advanced ? "drawAdvanced" : "drawPanel"
+        AppKitSelfTestWatchdog.shared.begin("K348-06 " + mode)
+        var allMatch: Bool = true
+        for auto in [false, true] {
+            defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: advanced, auto: auto),
+                forName: UserDefaults.argumentDomain)
+            // Controls prove that the interval, the Auto intervals and the update
+            // badge reach the drawing: a dropped argument changes the picture.
+            var otherInterval = detailed
+            if auto { otherInterval.autoIntervals = [:] } else { otherInterval.interval = 900 }
+            var otherAbout = detailed
+            otherAbout.about = AboutState()
+            guard let actual = k348Pixels(k348Snapshot(pair, inputs: detailed)),
+                  let direct = k348Reference(pair, advanced: advanced, inputs: detailed),
+                  let intervalControl = k348Reference(pair, advanced: advanced, inputs: otherInterval),
+                  let aboutControl = k348Reference(pair, advanced: advanced, inputs: otherAbout) else {
+                print("DIAG K348-06 \(mode) auto=\(auto) pixels unavailable")
+                allMatch = false
+                continue
+            }
+            let equal: Bool = actual.same(as: direct)
+            let intervalMatters: Bool = !direct.same(as: intervalControl)
+            let aboutMatters: Bool = !direct.same(as: aboutControl)
+            let matches: Bool = equal && intervalMatters && aboutMatters
+            if !matches {
+                print("DIAG K348-06 \(mode) auto=\(auto) equal=\(equal) intervalMatters=\(intervalMatters) aboutMatters=\(aboutMatters) actual=\(actual.width)x\(actual.height) direct=\(direct.width)x\(direct.height)")
+            }
+            allMatch = allMatch && matches
+        }
+        check(allMatch, "K348-06 \(mode): the picture is pixel for pixel what \(renderer) draws, including the interval and the update badge")
+    }
+}
+
+private func k348DrawView(_ view: LimitsPanelView) -> Bool {
+    let bounds = view.bounds
+    guard let ctx = bitmapContext(Int(ceil(bounds.width)), Int(ceil(bounds.height))) else { return false }
+    let previous = NSGraphicsContext.current
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    defer { NSGraphicsContext.current = previous }
+    view.draw(bounds)
+    return ctx.makeImage() != nil
+}
+
+private func k348ScrolledPanelChecks(_ check: (Bool, String) -> Void) {
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    let pasteboard = k348Pasteboard()
+    defer {
+        pasteboard.releaseGlobally()
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    let empty = LimitData(present: false)
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = k348Tall()
+    func copied(_ view: LimitsPanelView) -> K348Pixels? {
+        pasteboard.clearContents()
+        view.copyPanelSnapshot(to: pasteboard)
+        guard view.snapshotCopied, let png = pasteboard.data(forType: .png),
+              let rep = NSBitmapImageRep(data: png) else { return nil }
+        return k348Pixels(rep.cgImage)
+    }
+    for advanced in [false, true] {
+        let mode: String = advanced ? "Advanced" : "Simple"
+        AppKitSelfTestWatchdog.shared.begin("K348-04 " + mode)
+        defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: advanced), forName: UserDefaults.argumentDomain)
+        let contentHeight: CGFloat = mainPanelHeight(empty, empty)
+        let full = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: ceil(contentHeight)))
+        let small = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: 240))
+        for view in [full, small] {
+            view.claude = empty
+            view.codex = empty
+        }
+        let window = NSWindow(contentRect: small.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = small
+        small.mainScroll = 60
+        let drew: Bool = k348DrawView(small)
+        let scrollBefore: CGFloat = small.mainScroll
+        let overflow: Bool = small.bounds.height + 60 <= contentHeight
+        let windowIsSmall: Bool = window.frame.height == small.bounds.height
+        let scrolled: Bool = scrollBefore > 0
+
+        // Each copy captures its own clock. Accept the comparison only between two
+        // equal pictures of the full panel, so a minute boundary cannot decide it.
+        var stable: Bool = false
+        var same: Bool = false
+        var rowsOK: Bool = false
+        let expectedRows: Int = Int(ceil(contentHeight * 2))
+        for _ in 0..<3 {
+            guard !stable, let before = copied(full), let actual = copied(small), let after = copied(full) else { break }
+            stable = before.same(as: after)
+            same = actual.same(as: before)
+            rowsOK = actual.width == 720 && actual.height == expectedRows
+        }
+        let scrollKept: Bool = small.mainScroll == scrollBefore
+        let fixtureOK: Bool = drew && overflow && windowIsSmall && scrolled
+        let pictureOK: Bool = stable && same && rowsOK
+        let matches: Bool = fixtureOK && pictureOK && scrollKept
+        if !matches {
+            print("DIAG K348-04 \(mode) drew=\(drew) overflow=\(overflow) window=\(window.frame) bounds=\(small.bounds) content=\(contentHeight) scroll=\(scrollBefore) scrollKept=\(scrollKept)")
+            print("DIAG K348-04 \(mode) stable=\(stable) same=\(same) rows=\(rowsOK) expectedRows=\(expectedRows)")
+        }
+        check(matches, "K348-04 \(mode): a panel taller than its scrolled window is copied whole, exactly as from a full window")
+        full.mode = .settings    // ends the pending ticks
+        small.mode = .settings
+        window.close()
+    }
+}
+
+private func k348PasteboardChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 snapshot pasteboard")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    let pasteboard = k348Pasteboard()
+    defer {
+        pasteboard.releaseGlobally()
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    func putText(_ text: String) -> Int {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        return pasteboard.changeCount
+    }
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: false), forName: UserDefaults.argumentDomain)
+    let frame = k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: "ru")
+    guard let image = k348Snapshot(frame, inputs: K348Inputs()) else {
+        print("DIAG K348-07 snapshot unavailable")
+        check(false, "K348-07 no picture to write")
+        return
+    }
+    let points = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+    _ = putText("k348 previous text")
+    let written: Bool = writePanelSnapshot(image, size: points, to: pasteboard)
+    let holdsWritten: Bool = k348PasteboardHoldsPicture(pasteboard, width: image.width, height: image.height, checkID: "K348-07 write")
+    if !written { print("DIAG K348-07 write returned false") }
+    check(written && holdsWritten, "K348-07 one item replaces the previous contents with a PNG and a TIFF at 144 dpi; the PNG decodes with transparent corners")
+
+    let previous: String = "k348 kept text"
+    let count: Int = putText(previous)
+    let zeroRefused: Bool = !writePanelSnapshot(image, size: .zero, to: pasteboard)
+    let noHeightRefused: Bool = !writePanelSnapshot(image, size: NSSize(width: 360, height: 0), to: pasteboard)
+    let noWidthRefused: Bool = !writePanelSnapshot(image, size: NSSize(width: 0, height: 300), to: pasteboard)
+    let sameCount: Bool = pasteboard.changeCount == count
+    let sameText: Bool = pasteboard.string(forType: .string) == previous
+    let refused: Bool = zeroRefused && noHeightRefused && noWidthRefused
+    let intact: Bool = sameCount && sameText
+    if !refused || !intact {
+        print("DIAG K348-08 zero=\(zeroRefused) noHeight=\(noHeightRefused) noWidth=\(noWidthRefused) sameCount=\(sameCount) sameText=\(sameText)")
+    }
+    check(refused && intact, "K348-08 an empty size is refused and the previous pasteboard contents stay")
+
+    // The complete path from the panel: the size in points comes from the pixels.
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = k348Pair()
+    let empty = LimitData(present: false)
+    let view = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: 300))
+    view.claude = empty
+    view.codex = empty
+    let rows: Int = Int(ceil(mainPanelHeight(empty, empty) * 2))
+    _ = putText("k348 previous text")
+    view.copyPanelSnapshot(to: pasteboard)
+    let panelCopy: Bool = k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, checkID: "K348-07 panel")
+    view.mode = .settings
+    check(panelCopy, "K348-07 a copy from the panel has the same contents: PNG and TIFF, half as many points as pixels")
+}
+
+/// Runs the main run loop in short steps until `done` or the deadline.
+private func k348RunLoop(until deadline: TimeInterval, done: () -> Bool) {
+    while !done() && ProcessInfo.processInfo.systemUptime < deadline {
+        _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+}
+
+private func k348TickChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 copied tick")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    let pasteboard = k348Pasteboard()
+    defer {
+        pasteboard.releaseGlobally()
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: false), forName: UserDefaults.argumentDomain)
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = k348Pair()
+    let empty = LimitData(present: false)
+    let view = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: 300))
+    view.claude = empty
+    view.codex = empty
+
+    let startsLow: Bool = !view.snapshotCopied
+    let countBefore: Int = pasteboard.changeCount
+    view.copyPanelSnapshot(to: pasteboard)
+    let raised: Bool = view.snapshotCopied
+    let countFirst: Int = pasteboard.changeCount
+    view.copyPanelSnapshot(to: pasteboard)
+    let stillRaised: Bool = view.snapshotCopied
+    let countSecond: Int = pasteboard.changeCount
+    let bothWrote: Bool = countFirst != countBefore && countSecond != countFirst
+    let raises: Bool = startsLow && raised && stillRaised && bothWrote
+    if !raises {
+        print("DIAG K348-09 startsLow=\(startsLow) raised=\(raised) stillRaised=\(stillRaised) counts=\(countBefore),\(countFirst),\(countSecond)")
+    }
+    check(raises, "K348-09 a copy from the main screen raises the tick and a repeated copy keeps it raised")
+
+    let signIn = remoteSignInStrings(product: "claude", machine: "fixture", status: "expired", expiredReason: nil)
+    let modes: [PanelMode] = [.settings, .sounds, .whatsnew, .claudeFix, .remoteSignIn(signIn)]
+    let names: [String] = ["settings", "sounds", "whatsnew", "claudeFix", "remoteSignIn"]
+    var allCleared: Bool = true
+    var allIgnored: Bool = true
+    for (index, mode) in modes.enumerated() {
+        view.setMode(.main)
+        view.copyPanelSnapshot(to: pasteboard)
+        let raisedHere: Bool = view.snapshotCopied
+        view.setMode(mode)
+        let clearedNow: Bool = !view.snapshotCopied
+        view.setMode(.main)
+        let lowOnReturn: Bool = !view.snapshotCopied
+        let cleared: Bool = raisedHere && clearedNow && lowOnReturn
+        if !cleared {
+            print("DIAG K348-09 leave mode=\(names[index]) raised=\(raisedHere) cleared=\(clearedNow) lowOnReturn=\(lowOnReturn)")
+        }
+        allCleared = allCleared && cleared
+
+        view.setMode(mode)
+        let marker: String = "k348 " + names[index]
+        pasteboard.clearContents()
+        pasteboard.setString(marker, forType: .string)
+        let count: Int = pasteboard.changeCount
+        view.copyPanelSnapshot(to: pasteboard)
+        let sameCount: Bool = pasteboard.changeCount == count
+        let sameText: Bool = pasteboard.string(forType: .string) == marker
+        let staysLow: Bool = !view.snapshotCopied
+        let ignored: Bool = sameCount && sameText && staysLow
+        if !ignored {
+            print("DIAG K348-09 outside mode=\(names[index]) sameCount=\(sameCount) sameText=\(sameText) staysLow=\(staysLow)")
+        }
+        allIgnored = allIgnored && ignored
+    }
+    check(allCleared, "K348-09 leaving the main screen for any other one drops the tick at once")
+    check(allIgnored, "K348-09 outside the main screen a copy changes neither the pasteboard nor the tick")
+
+    // One wait covers the expiry, the restart and the independence from copiedCmd.
+    // A slow Mac fires timers late, never early: only the lower bound is strict.
+    AppKitSelfTestWatchdog.shared.begin("K348-10 tick expiry")
+    view.setMode(.main)
+    let command: String = "k348 fixture command"
+    let commandTimer = Timer(timeInterval: 60, repeats: false) { (_: Timer) -> Void in }
+    view.copiedCmd = command
+    view.copiedTimer = commandTimer
+    view.copyPanelSnapshot(to: pasteboard)
+    let firstRaised: Bool = view.snapshotCopied
+    let firstPress: TimeInterval = ProcessInfo.processInfo.systemUptime
+    k348RunLoop(until: firstPress + 0.9) { () -> Bool in false }
+    let waited: TimeInterval = ProcessInfo.processInfo.systemUptime - firstPress
+    let mayHaveExpired: Bool = waited >= 1.5
+    let firstKept: Bool = view.snapshotCopied || mayHaveExpired
+    let secondPress: TimeInterval = ProcessInfo.processInfo.systemUptime
+    view.copyPanelSnapshot(to: pasteboard)
+    let secondRaised: Bool = view.snapshotCopied
+    let commandWhileRaised: Bool = view.copiedCmd == command
+    k348RunLoop(until: secondPress + 3) { () -> Bool in !view.snapshotCopied }
+    let lasted: TimeInterval = ProcessInfo.processInfo.systemUptime - secondPress
+    let expired: Bool = !view.snapshotCopied
+    let restarted: Bool = lasted >= 1.5
+    let bothRaised: Bool = firstRaised && secondRaised
+    if !bothRaised || !firstKept || !expired || !restarted {
+        print("DIAG K348-10 firstRaised=\(firstRaised) firstKept=\(firstKept) waited=\(waited) secondRaised=\(secondRaised) expired=\(expired) lasted=\(lasted)")
+    }
+    check(bothRaised && firstKept && expired, "K348-10 the tick stays up at first and goes out by itself")
+    check(secondRaised && restarted, "K348-10 a repeated copy restarts the 1.6 s of the tick")
+
+    let commandAfterExpiry: Bool = view.copiedCmd == command
+    let timerUntouched: Bool = view.copiedTimer === commandTimer && commandTimer.isValid
+    view.copyPanelSnapshot(to: pasteboard)
+    view.copiedCmd = nil
+    let snapshotKept: Bool = view.snapshotCopied
+    view.copiedCmd = command
+    view.setMode(.claudeFix)
+    let commandAfterLeaving: Bool = view.copiedCmd == command
+    // copyToClipboard writes to the general pasteboard, so only its code is inspected.
+    let commandCode: String = k348ProductBody("func copyToClipboard(", end: "\n    }\n") ?? "snapshot source unavailable"
+    let commandIgnoresSnapshot: Bool = !commandCode.lowercased().contains("snapshot")
+    commandTimer.invalidate()
+    view.copiedTimer = nil
+    let commandKept: Bool = commandWhileRaised && commandAfterExpiry && commandAfterLeaving
+    let snapshotIndependent: Bool = snapshotKept && commandIgnoresSnapshot
+    let independent: Bool = commandKept && timerUntouched && snapshotIndependent
+    if !independent {
+        print("DIAG K348-11 whileRaised=\(commandWhileRaised) afterExpiry=\(commandAfterExpiry) afterLeaving=\(commandAfterLeaving) timer=\(timerUntouched) snapshotKept=\(snapshotKept) source=\(commandIgnoresSnapshot)")
+    }
+    check(independent, "K348-11 the copied-command tick and the snapshot tick do not affect each other")
+}
+
+private func renderK348SnapshotPreviews(previewDir: URL, check: (Bool, String) -> Void) {
+    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k348-previews", isDirectory: true)
+    let ready: Bool = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let pasteboard = k348Pasteboard()
+    defer {
+        pasteboard.releaseGlobally()
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+    }
+    var inputs = K348Inputs()
+    inputs.interval = 1800
+    for advanced in [false, true] {
+        for language in ["ru", "en"] {
+            let mode: String = advanced ? "advanced" : "simple"
+            let name: String = "k348-snapshot-\(mode)-\(language).png"
+            AppKitSelfTestWatchdog.shared.begin("K348 " + name)
+            defaults.setVolatileDomain(k348Preferences(saved, language: language, advanced: advanced), forName: UserDefaults.argumentDomain)
+            let frame = k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: language)
+            let rows: Int = Int(ceil(k348Height(frame, advanced: advanced) * 2))
+            pasteboard.clearContents()
+            var copied: Bool = false
+            if let image = k348Snapshot(frame, inputs: inputs) {
+                let points = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+                copied = writePanelSnapshot(image, size: points, to: pasteboard)
+            }
+            let holds: Bool = copied && k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, checkID: "K348-PNG " + name)
+            // The file is exactly the PNG that a paste would receive.
+            var stored: Bool = false
+            if ready, holds, let png = pasteboard.data(forType: .png) {
+                let file = directory.appendingPathComponent(name)
+                let wrote: Bool = (try? png.write(to: file, options: .atomic)) != nil
+                let readBack: Data? = try? Data(contentsOf: file)
+                let sameBytes: Bool = readBack == png
+                stored = wrote && sameBytes
+            }
+            if !stored { print("DIAG K348-PNG \(name) directory=\(ready) copied=\(copied) holds=\(holds) rows=\(rows)") }
+            check(stored, "K348-PNG " + name)
+        }
+    }
+}
+
+private func k348SnapshotChecks(previewDir: URL, check: (Bool, String) -> Void) {
+    k348RasterChecks(check)
+    k348FrameChecks(check)
+    k348ScrolledPanelChecks(check)
+    k348PasteboardChecks(check)
+    k348TickChecks(check)
+    renderK348SnapshotPreviews(previewDir: previewDir, check: check)
+}
+
 private func renderK345AdvancedPreviews(directory: URL, check: (Bool, String) -> Void) {
     let directoryReady = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
     let defaults = UserDefaults.standard
@@ -2982,6 +3715,7 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
     k347OpenSoundsChecks(check)
     renderK347SoundsPreviews(previewDir: previewDir, check: check)
     k347CreditCardChecks(previewDir: previewDir, check: check)
+    k348SnapshotChecks(previewDir: previewDir, check: check)
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }
