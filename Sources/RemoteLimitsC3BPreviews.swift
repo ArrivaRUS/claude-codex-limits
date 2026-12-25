@@ -3094,6 +3094,533 @@ private func renderK348SnapshotPreviews(previewDir: URL, check: (Bool, String) -
     }
 }
 
+// 3.4.8, part 2: the snapshot button in the header. Slots are in top-origin points.
+private func k348Slot(_ x: CGFloat, advanced: Bool) -> CGRect {
+    CGRect(x: x, y: advanced ? 21 : 14, width: 24, height: 24)
+}
+private func k348SnapshotSlot(advanced: Bool) -> CGRect { k348Slot(advanced ? 272 : 268, advanced: advanced) }
+
+private struct K348Drawing {
+    let height: CGFloat
+    let hits: [Hit]
+    let image: CGImage
+    let pixels: K348Pixels
+
+    /// A top-origin slot in the coordinates of hits, whose origin is at the bottom.
+    func hitRect(_ slot: CGRect) -> CGRect {
+        CGRect(x: slot.minX, y: height - slot.maxY, width: slot.width, height: slot.height)
+    }
+    func found(_ id: String) -> [Hit] {
+        hits.filter { (hit: Hit) -> Bool in hit.id == id }
+    }
+}
+
+private func k348Draw(_ frame: RemoteAccountFrame, advanced: Bool, copied: Bool) -> K348Drawing? {
+    let empty = LimitData(present: false)
+    let height: CGFloat = k348Height(frame, advanced: advanced)
+    guard height.isFinite, height > 0, let ctx = k348Context(720, Int(ceil(height * 2))) else { return nil }
+    ctx.scaleBy(x: 2, y: 2)
+    let size = CGSize(width: PANEL_W, height: height)
+    let hits: [Hit] = withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE, manual: .idle) { () -> [Hit] in
+        if advanced {
+            return drawAdvanced(ctx, size: size, claude: empty, codex: empty, interval: 1800,
+                                updated: C3_PREVIEW_NOW, snapshotCopied: copied)
+        }
+        return drawPanel(ctx, size: size, claude: empty, codex: empty, interval: 1800,
+                         updated: C3_PREVIEW_NOW, snapshotCopied: copied)
+    }
+    guard let image = ctx.makeImage(), let pixels = k348Pixels(image) else { return nil }
+    return K348Drawing(height: height, hits: hits, image: image, pixels: pixels)
+}
+
+private struct K348PixelRange {
+    let columns: Range<Int>
+    let rows: Range<Int>
+
+    init(_ rect: CGRect) {
+        columns = Int(rect.minX * 2)..<Int(rect.maxX * 2)
+        rows = Int(rect.minY * 2)..<Int(rect.maxY * 2)
+    }
+    func contains(_ x: Int, _ y: Int) -> Bool {
+        let inColumns: Bool = columns.contains(x)
+        let inRows: Bool = rows.contains(y)
+        return inColumns && inRows
+    }
+}
+
+private extension K348Pixels {
+    func channel(_ x: Int, _ y: Int, _ index: Int) -> Int {
+        let insideX: Bool = x >= 0 && x < width
+        let insideY: Bool = y >= 0 && y < height
+        guard insideX, insideY else { return 0 }
+        let offset: Int = (y * width + x) * 4 + index
+        return Int(bytes[offset])
+    }
+    /// The largest difference between the colour channels of two pixels.
+    func distance(_ x: Int, _ y: Int, fromX otherX: Int, y otherY: Int) -> Int {
+        var largest: Int = 0
+        for index in 0..<3 {
+            let first: Int = channel(x, y, index)
+            let second: Int = channel(otherX, otherY, index)
+            largest = max(largest, abs(first - second))
+        }
+        return largest
+    }
+    func greenCount(_ rect: CGRect) -> Int {
+        let range = K348PixelRange(rect)
+        var count: Int = 0
+        for y in range.rows {
+            for x in range.columns {
+                let red: Int = channel(x, y, 0)
+                let green: Int = channel(x, y, 1)
+                let blue: Int = channel(x, y, 2)
+                let bright: Bool = green >= 120
+                let overRed: Bool = green - red >= 50
+                let overBlue: Bool = green - blue >= 40
+                if bright && overRed && overBlue { count += 1 }
+            }
+        }
+        return count
+    }
+    /// Pixels that differ from the slot's own corner, where no symbol reaches.
+    func inkCount(_ rect: CGRect) -> Int {
+        let range = K348PixelRange(rect)
+        var count: Int = 0
+        for y in range.rows {
+            for x in range.columns {
+                let difference: Int = distance(x, y, fromX: range.columns.lowerBound, y: range.rows.lowerBound)
+                if difference >= 25 { count += 1 }
+            }
+        }
+        return count
+    }
+    /// Differing pixels outside (or inside) a rectangle; nil when the sizes differ.
+    func differences(from other: K348Pixels, in rect: CGRect, inside: Bool) -> Int? {
+        let sameWidth: Bool = width == other.width
+        let sameHeight: Bool = height == other.height
+        guard sameWidth, sameHeight else { return nil }
+        let range = K348PixelRange(rect)
+        var count: Int = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                if range.contains(x, y) != inside { continue }
+                let offset: Int = (y * width + x) * 4
+                var equal: Bool = true
+                for index in offset..<(offset + 4) where bytes[index] != other.bytes[index] { equal = false }
+                if !equal { count += 1 }
+            }
+        }
+        return count
+    }
+}
+
+private func k348SameHits(_ first: [Hit], _ second: [Hit]) -> Bool {
+    guard first.count == second.count else { return false }
+    return zip(first, second).allSatisfy { (pair: (Hit, Hit)) -> Bool in
+        let sameID: Bool = pair.0.id == pair.1.id
+        let sameRect: Bool = pair.0.rect == pair.1.rect
+        return sameID && sameRect
+    }
+}
+
+/// Camera, gear and refresh are each in their slot, apart, and win the click at their centres.
+private func k348HeaderMatches(_ drawing: K348Drawing, advancedHeader: Bool, checkID: String) -> Bool {
+    let ids: [String] = ["snapshot", "settings", "refresh"]
+    let columns: [CGFloat] = advancedHeader ? [272, 298, 324] : [268, 294, 320]
+    var rects: [CGRect] = []
+    var allPlaced: Bool = true
+    for (index, id) in ids.enumerated() {
+        let expected: CGRect = drawing.hitRect(k348Slot(columns[index], advanced: advancedHeader))
+        let found: [Hit] = drawing.found(id)
+        // Setup cards share the "settings" id with the gear, which is drawn first.
+        let countOK: Bool = id == "settings" ? !found.isEmpty : found.count == 1
+        let rectOK: Bool = found.first?.rect == expected
+        let center = CGPoint(x: expected.midX, y: expected.midY)
+        let clicked: String = panelHit(at: center, hits: drawing.hits)?.id ?? "none"
+        let clickOK: Bool = clicked == id
+        let placed: Bool = countOK && rectOK && clickOK
+        if !placed {
+            print("DIAG \(checkID) \(id) count=\(found.count) rect=\(String(describing: found.first?.rect)) expected=\(expected) clicked=\(clicked)")
+        }
+        allPlaced = allPlaced && placed
+        if let rect = found.first?.rect { rects.append(rect) }
+    }
+    var apart: Bool = rects.count == 3
+    for first in rects.indices {
+        for second in rects.indices where second > first {
+            if rects[first].intersects(rects[second]) { apart = false }
+        }
+    }
+    if !apart { print("DIAG \(checkID) header rects=\(rects)") }
+    return allPlaced && apart
+}
+
+private func k348HeaderChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 header buttons")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    func configure(_ language: String, advanced: Bool, paused: Bool = false) {
+        var prefs = k348Preferences(saved, language: language, advanced: advanced)
+        prefs["monitor_claude"] = !paused
+        prefs["monitor_codex"] = !paused
+        defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    }
+    for advanced in [false, true] {
+        let mode: String = advanced ? "Advanced" : "Simple"
+        for language in ["ru", "en"] {
+            configure(language, advanced: advanced)
+            let label: String = "K348-12 \(mode) \(language)"
+            var matches: Bool = false
+            if let drawing = k348Draw(k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: language), advanced: advanced, copied: false) {
+                matches = k348HeaderMatches(drawing, advancedHeader: advanced, checkID: label)
+            } else { print("DIAG \(label) drawing unavailable") }
+            check(matches, label + ": camera, gear and refresh have their own 24pt slots and win the click at their centres")
+        }
+
+        // With no accounts Advanced falls back to the Simple screen and its header.
+        let none = k348Frame([], now: C3_PREVIEW_NOW, language: "ru")
+        configure("ru", advanced: advanced)
+        var emptyOK: Bool = false
+        if let drawing = k348Draw(none, advanced: advanced, copied: false) {
+            emptyOK = k348HeaderMatches(drawing, advancedHeader: false, checkID: "K348-13 \(mode) empty")
+        } else { print("DIAG K348-13 \(mode) empty drawing unavailable") }
+        check(emptyOK, "K348-13 \(mode): the snapshot button is there without accounts")
+
+        configure("ru", advanced: advanced, paused: true)
+        let isPaused: Bool = monitoringPaused()
+        var pausedEmptyOK: Bool = false
+        var pausedRemoteOK: Bool = false
+        let remote: [AccountView] = [c3PreviewView(product: "claude", machines: ["vps"])]
+        if let drawing = k348Draw(none, advanced: advanced, copied: false) {
+            pausedEmptyOK = k348HeaderMatches(drawing, advancedHeader: false, checkID: "K348-13 \(mode) paused empty")
+        }
+        if let drawing = k348Draw(k348Frame(remote, now: C3_PREVIEW_NOW, language: "ru"), advanced: advanced, copied: false) {
+            pausedRemoteOK = k348HeaderMatches(drawing, advancedHeader: advanced, checkID: "K348-13 \(mode) paused remote")
+        }
+        let pausedOK: Bool = isPaused && pausedEmptyOK && pausedRemoteOK
+        if !pausedOK {
+            print("DIAG K348-13 \(mode) paused=\(isPaused) empty=\(pausedEmptyOK) remote=\(pausedRemoteOK)")
+        }
+        check(pausedOK, "K348-13 \(mode): the snapshot button is there while polling is paused, with and without accounts")
+    }
+
+    // The tick replaces the camera and touches nothing else.
+    let scenes: [(name: String, advanced: Bool, views: [AccountView])] = [
+        ("Simple", false, k348Pair()), ("Advanced", true, k348Pair()), ("Advanced without accounts", true, [])
+    ]
+    for scene in scenes {
+        AppKitSelfTestWatchdog.shared.begin("K348-14 " + scene.name)
+        configure("ru", advanced: scene.advanced)
+        let frame = k348Frame(scene.views, now: C3_PREVIEW_NOW, language: "ru")
+        let advancedHeader: Bool = scene.advanced && !scene.views.isEmpty
+        let slot: CGRect = k348SnapshotSlot(advanced: advancedHeader)
+        var matches: Bool = false
+        if let camera = k348Draw(frame, advanced: scene.advanced, copied: false),
+           let tick = k348Draw(frame, advanced: scene.advanced, copied: true) {
+            let cameraGreen: Int = camera.pixels.greenCount(slot)
+            let tickGreen: Int = tick.pixels.greenCount(slot)
+            let cameraInk: Int = camera.pixels.inkCount(slot)
+            let outside: Int = tick.pixels.differences(from: camera.pixels, in: slot, inside: false) ?? -1
+            let noGreen: Bool = cameraGreen == 0
+            let hasGreen: Bool = tickGreen >= 8
+            let hasCamera: Bool = cameraInk >= 20
+            let restSame: Bool = outside == 0
+            let sameHits: Bool = k348SameHits(camera.hits, tick.hits)
+            let symbols: Bool = noGreen && hasGreen && hasCamera
+            matches = symbols && restSame && sameHits
+            if !matches {
+                print("DIAG K348-14 \(scene.name) cameraGreen=\(cameraGreen) tickGreen=\(tickGreen) cameraInk=\(cameraInk) outside=\(outside) sameHits=\(sameHits)")
+            }
+        } else { print("DIAG K348-14 \(scene.name) drawing unavailable") }
+        check(matches, "K348-14 \(scene.name): a green tick replaces the camera; size, hits and every pixel outside the slot stay the same")
+    }
+
+    // Right of x = 200 the panel has only its vertical gradient, so the empty
+    // column at x = 352 is the background of the same row.
+    AppKitSelfTestWatchdog.shared.begin("K348-15 Advanced legend gap")
+    configure("ru", advanced: true)
+    let pair = k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: "ru")
+    var gapOK: Bool = false
+    if let camera = k348Draw(pair, advanced: true, copied: false), let tick = k348Draw(pair, advanced: true, copied: true) {
+        let rows: Range<Int> = 42..<102
+        let slotColumns: Range<Int> = 544..<592
+        // The camera is wider than the tick: its left edge is the first changed column.
+        let cameraLeft: Int? = slotColumns.first(where: { (x: Int) -> Bool in
+            rows.contains(where: { (y: Int) -> Bool in
+                let offset: Int = (y * 720 + x) * 4
+                return camera.pixels.bytes[offset + 1] != tick.pixels.bytes[offset + 1]
+            })
+        })
+        func hasInk(_ x: Int) -> Bool {
+            rows.contains(where: { (y: Int) -> Bool in camera.pixels.distance(x, y, fromX: 704, y: y) > 8 })
+        }
+        if let left = cameraLeft {
+            var labelRight: Int = left - 1
+            while labelRight >= 400 && !hasInk(labelRight) { labelRight -= 1 }
+            let labelFound: Bool = labelRight >= 400
+            let gap: Int = left - labelRight - 1
+            gapOK = labelFound && gap >= 12
+            if !gapOK { print("DIAG K348-15 cameraLeft=\(left)px labelRight=\(labelRight)px gap=\(gap)px") }
+        } else { print("DIAG K348-15 camera not found") }
+    } else { print("DIAG K348-15 drawing unavailable") }
+    check(gapOK, "K348-15 Advanced ru: at least 6pt of empty background separate the forecast legend from the camera")
+
+    AppKitSelfTestWatchdog.shared.begin("K348-16 Simple subtitle")
+    configure("ru", advanced: false)
+    var longViews: [AccountView] = k348Pair()
+    let longName: String = String(repeating: "W", count: 32)
+    longViews[0].caption = longName
+    longViews[0].customCaption = longName
+    var subtitleOK: Bool = false
+    if let short = k348Draw(pair, advanced: false, copied: false),
+       let long = k348Draw(k348Frame(longViews, now: C3_PREVIEW_NOW, language: "ru"), advanced: false, copied: false) {
+        // The subtitle starts at 56pt and may take 202pt.
+        let limit: CGFloat = 259
+        let beyond = CGRect(x: limit, y: 10, width: 293 - limit, height: 44)
+        let lastLetters = CGRect(x: 230, y: 32, width: 28, height: 16)
+        let past: Int = long.pixels.differences(from: short.pixels, in: beyond, inside: true) ?? -1
+        let reached: Int = long.pixels.differences(from: short.pixels, in: lastLetters, inside: true) ?? -1
+        let staysOut: Bool = past == 0
+        let isLong: Bool = reached > 0
+        subtitleOK = staysOut && isLong
+        if !subtitleOK {
+            print("DIAG K348-16 past=\(past) reached=\(reached) heights=\(short.height),\(long.height)")
+        }
+    } else { print("DIAG K348-16 drawing unavailable") }
+    check(subtitleOK, "K348-16 a long Simple subtitle is shortened before the camera slot")
+}
+
+/// The view's own drawing at 2x, without its subviews.
+private func k348DrawnView(_ view: LimitsPanelView) -> K348Pixels? {
+    let bounds = view.bounds
+    guard let ctx = k348Context(Int(ceil(bounds.width * 2)), Int(ceil(bounds.height * 2))) else { return nil }
+    ctx.scaleBy(x: 2, y: 2)
+    let previous = NSGraphicsContext.current
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    defer { NSGraphicsContext.current = previous }
+    view.draw(bounds)
+    return k348Pixels(ctx.makeImage())
+}
+
+private func k348SnapshotButtons(_ view: LimitsPanelView) -> [NSButton] {
+    let buttons: [NSButton] = view.subviews.compactMap { (subview: NSView) -> NSButton? in subview as? NSButton }
+    return buttons.filter { (button: NSButton) -> Bool in button.identifier?.rawValue == "snapshot" }
+}
+
+private func k348ButtonChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 native snapshot button")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    let pasteboard = k348Pasteboard()
+    defer {
+        pasteboard.releaseGlobally()
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = k348Pair()
+    let empty = LimitData(present: false)
+    func makeView() -> LimitsPanelView {
+        let height: CGFloat = ceil(mainPanelHeight(empty, empty))
+        let view = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: height))
+        view.claude = empty
+        view.codex = empty
+        return view
+    }
+    /// Drops the tick without a redraw, so the next draw reuses the same button.
+    func dropTick(_ view: LimitsPanelView) {
+        view.mode = .settings
+        view.mode = .main
+    }
+    func buttonMatches(_ view: LimitsPanelView, title: String, advancedHeader: Bool, checkID: String) -> Bool {
+        let buttons: [NSButton] = k348SnapshotButtons(view)
+        guard buttons.count == 1, let button = buttons.first else {
+            print("DIAG \(checkID) buttons=\(buttons.count)")
+            return false
+        }
+        let slot: CGRect = k348SnapshotSlot(advanced: advancedHeader)
+        let expected = CGRect(x: slot.minX, y: view.bounds.height - slot.maxY, width: 24, height: 24)
+        let label: String = button.accessibilityLabel() ?? "none"
+        let tip: String = button.toolTip ?? "none"
+        let labelOK: Bool = label == title
+        let tipOK: Bool = tip == title
+        let frameOK: Bool = button.frame == expected
+        let usable: Bool = button.isEnabled && !button.isHidden
+        let matches: Bool = labelOK && tipOK && frameOK && usable
+        if !matches {
+            print("DIAG \(checkID) label=\(label) tip=\(tip) frame=\(button.frame) expected=\(expected) usable=\(usable)")
+        }
+        return matches
+    }
+    let titles: [(language: String, idle: String, copied: String)] = [
+        ("ru", "Скопировать снимок панели", "Скопировано"), ("en", "Copy panel snapshot", "Copied")
+    ]
+    for item in titles {
+        var languageOK: Bool = true
+        for advanced in [false, true] {
+            let label: String = "K348-17 \(item.language) advanced=\(advanced)"
+            defaults.setVolatileDomain(k348Preferences(saved, language: item.language, advanced: advanced), forName: UserDefaults.argumentDomain)
+            let view = makeView()
+            let firstDraw: Bool = k348DrawView(view)
+            let idleOK: Bool = buttonMatches(view, title: item.idle, advancedHeader: advanced, checkID: label + " idle")
+            view.copyPanelSnapshot(to: pasteboard)
+            let raised: Bool = view.snapshotCopied
+            let secondDraw: Bool = k348DrawView(view)
+            let copiedOK: Bool = buttonMatches(view, title: item.copied, advancedHeader: advanced, checkID: label + " copied")
+            dropTick(view)
+            let thirdDraw: Bool = k348DrawView(view)
+            let resetOK: Bool = buttonMatches(view, title: item.idle, advancedHeader: advanced, checkID: label + " reset")
+            let drew: Bool = firstDraw && secondDraw && thirdDraw
+            let namesOK: Bool = idleOK && copiedOK && resetOK
+            let modeOK: Bool = drew && raised && namesOK
+            if !modeOK {
+                print("DIAG \(label) drew=\(drew) raised=\(raised) idle=\(idleOK) copied=\(copiedOK) reset=\(resetOK)")
+            }
+            languageOK = languageOK && modeOK
+        }
+        check(languageOK, "K348-17 \(item.language): the native button is enabled, and its name and one-line tooltip follow the tick and return after it")
+    }
+
+    var pausedPrefs = k348Preferences(saved, language: "ru", advanced: false)
+    pausedPrefs["monitor_claude"] = false
+    pausedPrefs["monitor_codex"] = false
+    defaults.setVolatileDomain(pausedPrefs, forName: UserDefaults.argumentDomain)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
+    let pausedView = makeView()
+    let pausedDrew: Bool = k348DrawView(pausedView)
+    let pausedButton: Bool = buttonMatches(pausedView, title: titles[0].idle, advancedHeader: false, checkID: "K348-17 paused")
+    let pausedState: Bool = monitoringPaused()
+    if !pausedDrew || !pausedState { print("DIAG K348-17 paused drew=\(pausedDrew) paused=\(pausedState)") }
+    check(pausedDrew && pausedState && pausedButton, "K348-17 the native button stays enabled while polling is paused and there are no accounts")
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = k348Pair()
+
+    func copiedPicture(_ view: LimitsPanelView) -> K348Pixels? {
+        pasteboard.clearContents()
+        view.copyPanelSnapshot(to: pasteboard)
+        guard view.snapshotCopied, let png = pasteboard.data(forType: .png),
+              let rep = NSBitmapImageRep(data: png) else { return nil }
+        return k348Pixels(rep.cgImage)
+    }
+    for advanced in [false, true] {
+        let mode: String = advanced ? "Advanced" : "Simple"
+        AppKitSelfTestWatchdog.shared.begin("K348-18 " + mode)
+        defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: advanced), forName: UserDefaults.argumentDomain)
+        let slot: CGRect = k348SnapshotSlot(advanced: advanced)
+        let view = makeView()
+        let idleGreen: Int = k348DrawnView(view)?.greenCount(slot) ?? -1
+        let idleHits: [Hit] = view.hits
+        let idleHeight: CGFloat = mainPanelHeight(empty, empty)
+        view.copyPanelSnapshot(to: pasteboard)
+        let tickGreen: Int = k348DrawnView(view)?.greenCount(slot) ?? -1
+        let tickHeight: CGFloat = mainPanelHeight(empty, empty)
+        let sameHits: Bool = k348SameHits(idleHits, view.hits)
+        dropTick(view)
+        let resetGreen: Int = k348DrawnView(view)?.greenCount(slot) ?? -1
+        let idleOK: Bool = idleGreen == 0
+        let tickOK: Bool = tickGreen >= 8
+        let resetOK: Bool = resetGreen == 0
+        let sameHeight: Bool = idleHeight == tickHeight
+        let shows: Bool = idleOK && tickOK && resetOK
+        let steady: Bool = sameHits && sameHeight && !idleHits.isEmpty
+        if !shows || !steady {
+            print("DIAG K348-18 \(mode) green=\(idleGreen),\(tickGreen),\(resetGreen) sameHits=\(sameHits) hits=\(idleHits.count) heights=\(idleHeight),\(tickHeight)")
+        }
+        check(shows && steady, "K348-18 \(mode): the panel shows the tick only while it is raised and keeps its height and hits")
+
+        // As in K348-04, two equal pictures without the tick rule out a minute boundary.
+        var stable: Bool = false
+        var same: Bool = false
+        var pictureGreen: Int = -1
+        for _ in 0..<3 {
+            guard !stable, let before = copiedPicture(view), let raised = copiedPicture(view) else { break }
+            dropTick(view)
+            guard let after = copiedPicture(view) else { break }
+            dropTick(view)
+            stable = before.same(as: after)
+            same = raised.same(as: before)
+            pictureGreen = raised.greenCount(slot)
+        }
+        let noTick: Bool = pictureGreen == 0
+        let pictureOK: Bool = stable && same && noTick
+        if !pictureOK { print("DIAG K348-19 \(mode) stable=\(stable) same=\(same) green=\(pictureGreen)") }
+        check(pictureOK, "K348-19 \(mode): a picture copied while the tick is raised still shows the camera")
+        view.mode = .settings
+    }
+
+    // Count the real assignments: the same text set again would restart the hover delay.
+    AppKitSelfTestWatchdog.shared.begin("K348-20 tooltip assignments")
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: false), forName: UserDefaults.argumentDomain)
+    let selector = NSSelectorFromString("setToolTip:")
+    guard let method = class_getInstanceMethod(NSButton.self, selector) else {
+        print("DIAG K348-20 method=false")
+        check(false, "K348-20 tooltip setter unavailable")
+        return
+    }
+    typealias SetToolTip = @convention(c) (NSView, Selector, NSString?) -> Void
+    let original = unsafeBitCast(method_getImplementation(method), to: SetToolTip.self)
+    var assignments: Int = 0
+    let counting: @convention(block) (NSView, NSString?) -> Void = { (target: NSView, value: NSString?) -> Void in
+        if target.identifier?.rawValue == "snapshot" { assignments += 1 }
+        original(target, selector, value)
+    }
+    let countingIMP = imp_implementationWithBlock(counting)
+    let savedIMP = method_setImplementation(method, countingIMP)
+    defer {
+        method_setImplementation(method, savedIMP)
+        _ = imp_removeBlock(countingIMP)
+    }
+    let view = makeView()
+    _ = k348DrawView(view)
+    let afterFirst: Int = assignments
+    _ = k348DrawView(view)
+    let afterRepeat: Int = assignments
+    view.copyPanelSnapshot(to: pasteboard)
+    _ = k348DrawView(view)
+    let afterTick: Int = assignments
+    _ = k348DrawView(view)
+    let afterTickRepeat: Int = assignments
+    view.mode = .settings
+    let setAtFirst: Bool = afterFirst > 0
+    let setOnTick: Bool = afterTick > afterRepeat
+    let idleQuiet: Bool = afterRepeat == afterFirst
+    let tickQuiet: Bool = afterTickRepeat == afterTick
+    let assignsOnChange: Bool = setAtFirst && setOnTick
+    let quiet: Bool = idleQuiet && tickQuiet
+    if !assignsOnChange || !quiet {
+        print("DIAG K348-20 assignments=\(afterFirst),\(afterRepeat),\(afterTick),\(afterTickRepeat)")
+    }
+    check(assignsOnChange && quiet, "K348-20 the button's tooltip is assigned only when its text changes")
+}
+
+private func renderK348HeaderPreviews(previewDir: URL, check: (Bool, String) -> Void) {
+    let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k348-previews", isDirectory: true)
+    let ready: Bool = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    for advanced in [false, true] {
+        let mode: String = advanced ? "advanced" : "simple"
+        let name: String = "k348-header-copied-\(mode)-ru.png"
+        AppKitSelfTestWatchdog.shared.begin("K348 " + name)
+        defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: advanced), forName: UserDefaults.argumentDomain)
+        let drawing = k348Draw(k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: "ru"), advanced: advanced, copied: true)
+        let green: Int = drawing?.pixels.greenCount(k348SnapshotSlot(advanced: advanced)) ?? -1
+        let hasTick: Bool = green >= 8
+        var stored: Bool = false
+        if ready, hasTick, let image = drawing?.image,
+           let destination = CGImageDestinationCreateWithURL(directory.appendingPathComponent(name) as CFURL,
+               "public.png" as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, image, nil)
+            stored = CGImageDestinationFinalize(destination)
+        }
+        if !stored { print("DIAG K348-PNG \(name) directory=\(ready) drawing=\(drawing != nil) green=\(green)") }
+        check(stored, "K348-PNG " + name)
+    }
+}
+
 private func k348SnapshotChecks(previewDir: URL, check: (Bool, String) -> Void) {
     k348RasterChecks(check)
     k348FrameChecks(check)
@@ -3101,6 +3628,9 @@ private func k348SnapshotChecks(previewDir: URL, check: (Bool, String) -> Void) 
     k348PasteboardChecks(check)
     k348TickChecks(check)
     renderK348SnapshotPreviews(previewDir: previewDir, check: check)
+    k348HeaderChecks(check)
+    k348ButtonChecks(check)
+    renderK348HeaderPreviews(previewDir: previewDir, check: check)
 }
 
 private func renderK345AdvancedPreviews(directory: URL, check: (Bool, String) -> Void) {
