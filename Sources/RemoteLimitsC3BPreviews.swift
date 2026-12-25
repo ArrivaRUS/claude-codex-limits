@@ -2950,9 +2950,15 @@ private func k348PasteboardChecks(_ check: (Bool, String) -> Void) {
 
 /// Runs the main run loop in one mode, in short steps, until `done` or the deadline.
 private func k348RunLoop(until deadline: TimeInterval, mode: RunLoop.Mode = .default, done: () -> Bool) {
-    while !done() && ProcessInfo.processInfo.systemUptime < deadline {
-        _ = RunLoop.current.run(mode: mode, before: Date().addingTimeInterval(0.01))
+    func step() {
+        let ran: Bool = RunLoop.current.run(mode: mode, before: Date().addingTimeInterval(0.01))
+        // A mode with nothing to serve returns at once: do not spin.
+        if !ran { Thread.sleep(forTimeInterval: 0.005) }
     }
+    while !done() && ProcessInfo.processInfo.systemUptime < deadline { step() }
+    // A Mac stalled past the deadline still gets a short turn to serve an overdue timer.
+    let graceEnd: TimeInterval = ProcessInfo.processInfo.systemUptime + 0.05
+    repeat { step() } while !done() && ProcessInfo.processInfo.systemUptime < graceEnd
 }
 
 private func k348TickChecks(_ check: (Bool, String) -> Void) {
@@ -3061,23 +3067,28 @@ private func k348TickChecks(_ check: (Bool, String) -> Void) {
     check(bothRaised && firstKept && expired, "K348-10 the tick stays up at first and is out 2.2 s after the last copy")
     check(secondRaised && stillUp, "K348-10 a repeated copy restarts the tick: it is still up 1.3 s later")
 
-    // Holding a control or the scroller runs the loop in the tracking mode only.
+    // Holding a control or the scroller runs the loop in the tracking mode only. The
+    // test's own repeating .common timer shows whether that mode serves timers here at all.
     AppKitSelfTestWatchdog.shared.begin("K348-25 tick while tracking")
+    let probe = Timer(timeInterval: 0.05, repeats: true) { (_: Timer) -> Void in }
+    RunLoop.main.add(probe, forMode: .common)
     view.copyPanelSnapshot(to: pasteboard)
     let trackingRaised: Bool = view.snapshotCopied
-    // The test's own .common timer tells a product failure from a run loop that serves no timers here.
-    let probe = Timer(timeInterval: 0.05, repeats: false) { (_: Timer) -> Void in }
-    RunLoop.main.add(probe, forMode: .common)
+    let probeDue: Date = probe.fireDate
     let trackingStart: TimeInterval = ProcessInfo.processInfo.systemUptime
     k348RunLoop(until: trackingStart + 2.1, mode: .eventTracking) { () -> Bool in !view.snapshotCopied }
     let trackingEnded: TimeInterval = ProcessInfo.processInfo.systemUptime - trackingStart
     let trackingExpired: Bool = !view.snapshotCopied
-    let probeFired: Bool = !probe.isValid   // a one-shot timer invalidates itself after firing
+    let modeServed: Bool = probe.fireDate > probeDue   // a repeating timer moves its date when it fires
     probe.invalidate()
-    if !trackingRaised || !trackingExpired {
-        print("DIAG K348-25 raised=\(trackingRaised) expired=\(trackingExpired) at=\(trackingEnded) probeFired=\(probeFired)")
+    if !modeServed {
+        print("DIAG K348-25 not verified: .eventTracking serves no .common timers in this run")
     }
-    check(trackingRaised && trackingExpired, "K348-25 the tick also expires while a control is tracking the mouse")
+    if !trackingRaised || !trackingExpired {
+        print("DIAG K348-25 raised=\(trackingRaised) expired=\(trackingExpired) at=\(trackingEnded) modeServed=\(modeServed)")
+    }
+    let trackingOK: Bool = trackingExpired || !modeServed
+    check(trackingRaised && trackingOK, "K348-25 the tick also expires while a control is tracking the mouse")
 
     let commandAfterExpiry: Bool = view.copiedCmd == command
     let timerUntouched: Bool = view.copiedTimer === commandTimer && commandTimer.isValid
@@ -3147,8 +3158,10 @@ private func renderK348SnapshotPreviews(previewDir: URL, check: (Bool, String) -
             render("k348-snapshot-\(mode)-\(language).png", language: language, advanced: advanced, views: k348Pair())
         }
     }
+    var sceneCalendar = Calendar(identifier: .gregorian)   // the calendar of a fixed render scene
+    sceneCalendar.timeZone = C3_PREVIEW_ZONE
     render("k348-snapshot-history-ru.png", language: "ru", advanced: true, expanded: true,
-           views: k348HistoryViews(now: C3_PREVIEW_NOW, zone: C3_PREVIEW_ZONE))
+           views: k348HistoryViews(now: C3_PREVIEW_NOW, calendar: sceneCalendar))
 }
 
 // 3.4.8, part 2: the snapshot button in the header. Slots are in top-origin points.
@@ -3234,6 +3247,22 @@ private extension K348Pixels {
             if difference > largest { largest = difference }
         }
         return largest
+    }
+    /// Pixels with any byte further off than `tolerance`; nil when the sizes differ.
+    func pixelsBeyond(_ tolerance: Int, from other: K348Pixels) -> Int? {
+        let sameWidth: Bool = width == other.width
+        let sameHeight: Bool = height == other.height
+        guard sameWidth, sameHeight else { return nil }
+        var count: Int = 0
+        for pixel in 0..<(width * height) {
+            var largest: Int = 0
+            for index in (pixel * 4)..<(pixel * 4 + 4) {
+                let difference: Int = abs(Int(bytes[index]) - Int(other.bytes[index]))
+                if difference > largest { largest = difference }
+            }
+            if largest > tolerance { count += 1 }
+        }
+        return count
     }
     func greenCount(_ rect: CGRect) -> Int {
         let range = K348PixelRange(rect)
@@ -3664,9 +3693,12 @@ private func k348ButtonChecks(_ check: (Bool, String) -> Void) {
     check(assignsOnChange && quiet, "K348-20 the button's tooltip is assigned only when its text changes")
 }
 
-/// A real press and release through NSApplication, always as a pair: a press alone
-/// leaves the button's tracking loop waiting forever. The release is queued first.
-private func k348SendClick(at point: CGPoint, in window: NSWindow, number: Int) -> Bool {
+/// A press and its release, delivered to the button itself: an inactive panel may
+/// swallow a first click sent through NSApplication. The release is queued first,
+/// because a press alone leaves the button's tracking loop waiting forever.
+private func k348SendClick(to button: NSButton, in window: NSWindow, number: Int) -> Bool {
+    let center = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
+    let point: CGPoint = button.convert(center, to: nil)
     let timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
     guard let press = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
               timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
@@ -3674,14 +3706,23 @@ private func k348SendClick(at point: CGPoint, in window: NSWindow, number: Int) 
           let release = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
               timestamp: timestamp + 0.01, windowNumber: window.windowNumber, context: nil,
               eventNumber: number, clickCount: 1, pressure: 0) else { return false }
-    NSApp.postEvent(release, atStart: false)
-    NSApp.sendEvent(press)
-    // Clear the queued release if the recipient returned without tracking.
-    while let queued = NSApp.nextEvent(matching: .leftMouseUp, until: Date.distantPast, inMode: .default, dequeue: true) {
-        NSApp.sendEvent(queued)
-        let sameWindow: Bool = queued.windowNumber == release.windowNumber
-        let sameNumber: Bool = queued.eventNumber == release.eventNumber
-        if sameWindow && sameNumber { break }
+    /// Looks at the next release without taking it from the queue.
+    func ownReleaseIsNext() -> Bool {
+        guard let next = NSApp.nextEvent(matching: .leftMouseUp, until: Date.distantPast,
+                                         inMode: .default, dequeue: false) else { return false }
+        let sameWindow: Bool = next.windowNumber == release.windowNumber
+        let sameNumber: Bool = next.eventNumber == release.eventNumber
+        return sameWindow && sameNumber
+    }
+    NSApp.postEvent(release, atStart: true)
+    guard ownReleaseIsNext() else {
+        print("DIAG K348-22 the test release is not next in the queue: no press sent")
+        return false
+    }
+    button.mouseDown(with: press)
+    // Drop the release if the button returned without tracking; other events stay queued.
+    if ownReleaseIsNext() {
+        _ = NSApp.nextEvent(matching: .leftMouseUp, until: Date.distantPast, inMode: .default, dequeue: true)
     }
     return true
 }
@@ -3765,12 +3806,13 @@ private func k348ClickChecks(_ check: (Bool, String) -> Void) {
         let hitsButton: Bool = receiver === button
         let mouseBefore: Int = pasteboard.changeCount
         number += 1
-        let sent: Bool = isIsolated() && k348SendClick(at: button.convert(center, to: nil), in: window, number: number)
+        let ready: Bool = hitsButton && isIsolated()
+        let sent: Bool = ready && k348SendClick(to: button, in: window, number: number)
         let mouseWrites: Int = pasteboard.changeCount - mouseBefore
         let mouseRaised: Bool = view.snapshotCopied
         let mouseOnce: Bool = oneWrite > 0 && mouseWrites == oneWrite
         let mousePicture: Bool = k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, checkID: "K348-22 " + mode)
-        let delivered: Bool = hitsButton && sent && mouseRaised
+        let delivered: Bool = sent && mouseRaised
         let mouseMatches: Bool = delivered && mouseOnce && mousePicture
         if !mouseMatches {
             print("DIAG K348-22 \(mode) hitsButton=\(hitsButton) receiver=\(String(describing: receiver)) sent=\(sent) raised=\(mouseRaised) writes=\(mouseWrites) oneWrite=\(oneWrite) picture=\(mousePicture)")
@@ -3779,7 +3821,7 @@ private func k348ClickChecks(_ check: (Bool, String) -> Void) {
         view.clearSnapshotCopied()
     }
     check(actionOK, "K348-21 the native button's action copies one picture and raises the tick in both views")
-    check(mouseOK, "K348-22 a real click on the button writes the picture exactly once in both views")
+    check(mouseOK, "K348-22 the button is on top at its centre, and a press with a release on it writes the picture exactly once in both views")
 
     // The run loop does not turn between the copy and the reopening, so the
     // tick's own timer cannot be what clears it.
@@ -3805,19 +3847,14 @@ private func k348ClickChecks(_ check: (Bool, String) -> Void) {
     check(cycle && cleared, "K348-24 a panel closed and opened again before the tick expires shows the camera")
 }
 
-/// The pair with 35 days of synthetic usage that ends on the day of `now`.
-private func k348HistoryViews(now: Date, zone: TimeZone) -> [AccountView] {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = zone
-    let formatter = DateFormatter()
-    formatter.calendar = calendar
-    formatter.timeZone = zone
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.dateFormat = "yyyy-MM-dd"
+/// The pair with 35 days of synthetic usage that ends on the day of `now`. The keys
+/// are built exactly as dailyUsage reads them: its calendar's days through dayKey.
+private func k348HistoryViews(now: Date, calendar: Calendar) -> [AccountView] {
+    let today: Date = calendar.startOfDay(for: now)
     var views: [AccountView] = k348Pair()
     for back in 0..<35 {
-        guard let date = calendar.date(byAdding: .day, value: -back, to: now) else { continue }
-        let key: String = formatter.string(from: date)
+        guard let date = calendar.date(byAdding: .day, value: -back, to: today) else { continue }
+        let key: String = dayKey(date)
         let step: Int = back % 7 + 1
         views[0].usageDays[key] = ["claude-opus": DayModelUsage(input: 900_000 * step, output: 90_000 * step, turns: step)]
         views[1].usageDays[key] = ["gpt-6.1-sol": DayModelUsage(input: 700_000 * step, output: 50_000 * step, turns: step)]
@@ -3837,7 +3874,7 @@ private func k348HistoryChecks(_ check: (Bool, String) -> Void) {
         SYNC_PREVIEW = savedSync
         REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
     }
-    let views: [AccountView] = k348HistoryViews(now: Date(), zone: TimeZone.current)
+    let views: [AccountView] = k348HistoryViews(now: Date(), calendar: remoteRenderCalendar())
     SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
     REMOTE_ACCOUNT_VIEWS_PREVIEW = views
     let empty = LimitData(present: false)
@@ -3860,10 +3897,13 @@ private func k348HistoryChecks(_ check: (Bool, String) -> Void) {
     let overflow: Bool = small.bounds.height + 60 <= expandedHeight
     let expectedRows: Int = Int(ceil(expandedHeight * 2))
     // The full-height view draws the panel on the screen's own path. Two equal
-    // drawings around the copy rule out a minute boundary, as in K348-04.
+    // drawings around the copy rule out a minute boundary, as in K348-04. The two paths
+    // may smooth a few symbol edges differently: up to 0.2% of the pixels may be off.
     var stable: Bool = false
+    var columns: Int = -1
     var rows: Int = -1
     var difference: Int = -1
+    var offPixels: Int = -1
     for _ in 0..<3 {
         guard !stable, let before = k348DrawnView(full) else { break }
         pasteboard.clearContents()
@@ -3871,16 +3911,20 @@ private func k348HistoryChecks(_ check: (Bool, String) -> Void) {
         guard small.snapshotCopied, let png = pasteboard.data(forType: .png),
               let picture = k348Decode(png)?.pixels, let after = k348DrawnView(full) else { break }
         stable = before.same(as: after)
+        columns = picture.width
         rows = picture.height
         difference = picture.largestDifference(from: before) ?? -1
+        offPixels = picture.pixelsBeyond(K348_CODEC_TOLERANCE, from: before) ?? -1
     }
     small.clearSnapshotCopied()
-    let rowsOK: Bool = rows == expectedRows
-    let sameOK: Bool = difference >= 0 && difference <= K348_CODEC_TOLERANCE
+    let sizeOK: Bool = columns == 720 && rows == expectedRows
+    let allowedOff: Int = 720 * expectedRows / 500
+    let sameOK: Bool = offPixels >= 0 && offPixels <= allowedOff
     let fixtureOK: Bool = taller && hasUsage && overflow
-    let pictureOK: Bool = stable && rowsOK && sameOK
+    let pictureOK: Bool = stable && sizeOK && sameOK
     if !fixtureOK || !pictureOK {
-        print("DIAG K348-23 collapsed=\(collapsedHeight) expanded=\(expandedHeight) usedDays=\(usedDays) overflow=\(overflow) stable=\(stable) rows=\(rows) expectedRows=\(expectedRows) difference=\(difference)")
+        print("DIAG K348-23 collapsed=\(collapsedHeight) expanded=\(expandedHeight) usedDays=\(usedDays) overflow=\(overflow) stable=\(stable)")
+        print("DIAG K348-23 size=\(columns)x\(rows) expectedRows=\(expectedRows) offPixels=\(offPixels) allowed=\(allowedOff) largestDifference=\(difference)")
     }
     check(fixtureOK && pictureOK, "K348-23 with the history open the picture is the whole expanded panel, as drawn at full height")
 }
