@@ -7956,7 +7956,7 @@ func renderPanelSnapshot(claude: LimitData, codex: LimitData, interval: TimeInte
 
 /// Replace the pasteboard contents with one picture, offered as PNG and TIFF. `size` is in points:
 /// it sets the resolution, so a 2x picture is pasted at the panel's own size.
-func writePanelSnapshot(_ image: CGImage, size: NSSize, to pasteboard: NSPasteboard = .general) -> Bool {
+func writePanelSnapshot(_ image: CGImage, size: NSSize, to pasteboard: NSPasteboard) -> Bool {
     guard size.width > 0, size.height > 0 else { return false }
     let bitmap = NSBitmapImageRep(cgImage: image)
     bitmap.size = size

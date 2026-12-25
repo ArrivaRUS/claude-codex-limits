@@ -2372,8 +2372,9 @@ private func renderK347SoundsPreviews(previewDir: URL, check: (Bool, String) -> 
 
 // 3.4.8, part 1: the panel picture on the clipboard. Every check uses a uniquely
 // named pasteboard and synthetic accounts; NSPasteboard.general is never touched.
-// Never call copyPanelSnapshot() here without its argument, and never click the
-// "snapshot" hit: both write to the owner's clipboard.
+// A click on the "snapshot" button writes to the view's snapshotPasteboard, which is
+// the owner's clipboard by default. Only click it after replacing that pasteboard
+// with a named one, right after creating the view, as k348ClickChecks does.
 private struct K348Pixels {
     let width: Int
     let height: Int
@@ -2455,8 +2456,22 @@ private func k348Pasteboard() -> NSPasteboard {
     NSPasteboard(name: NSPasteboard.Name("ccl-k348-" + UUID().uuidString))
 }
 
-/// One pasteboard item, PNG and TIFF, both at 144 dpi; the PNG decodes to the same size with clear corners.
-private func k348PasteboardHoldsPicture(_ pasteboard: NSPasteboard, width: Int, height: Int, checkID: String) -> Bool {
+/// PNG stores straight alpha, so half-transparent edge pixels may come back slightly rounded.
+private let K348_CODEC_TOLERANCE: Int = 3
+
+/// The format found in the bytes themselves, whatever pasteboard type they are filed under.
+private func k348Decode(_ data: Data) -> (format: String, pixels: K348Pixels)? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let type = CGImageSourceGetType(source),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          let pixels = k348Pixels(image) else { return nil }
+    return (format: type as String, pixels: pixels)
+}
+
+/// One pasteboard item with a real PNG and a real TIFF at 144 dpi, both with clear corners
+/// and, when the source picture is known, with its pixels.
+private func k348PasteboardHoldsPicture(_ pasteboard: NSPasteboard, width: Int, height: Int,
+                                        source: K348Pixels? = nil, checkID: String) -> Bool {
     let items: [NSPasteboardItem] = pasteboard.pasteboardItems ?? []
     let types: [NSPasteboard.PasteboardType] = items.first?.types ?? []
     let oneItem: Bool = items.count == 1
@@ -2466,13 +2481,19 @@ private func k348PasteboardHoldsPicture(_ pasteboard: NSPasteboard, width: Int, 
     guard let item = items.first,
           let png = item.data(forType: .png), let tiff = item.data(forType: .tiff),
           let pngRep = NSBitmapImageRep(data: png), let tiffRep = NSBitmapImageRep(data: tiff),
-          let pixels = k348Pixels(pngRep.cgImage) else {
+          let pngPicture = k348Decode(png), let tiffPicture = k348Decode(tiff) else {
         let typeNames: [String] = types.map { (kind: NSPasteboard.PasteboardType) -> String in kind.rawValue }
         print("DIAG \(checkID) items=\(items.count) types=\(typeNames) undecodable")
         return false
     }
-    let signature: [UInt8] = [0x89, 0x50, 0x4E, 0x47]
-    let isPNG: Bool = Array(png.prefix(4)) == signature
+    let isPNG: Bool = pngPicture.format == "public.png"
+    let isTIFF: Bool = tiffPicture.format == "public.tiff"
+    // Without a known source the two pictures are still compared with each other.
+    let reference: K348Pixels = source ?? tiffPicture.pixels
+    let pngDifference: Int = pngPicture.pixels.largestDifference(from: reference) ?? -1
+    let tiffDifference: Int = tiffPicture.pixels.largestDifference(from: reference) ?? -1
+    let pngSame: Bool = pngDifference >= 0 && pngDifference <= K348_CODEC_TOLERANCE
+    let tiffSame: Bool = tiffDifference >= 0 && tiffDifference <= K348_CODEC_TOLERANCE
     let pngPixels: Bool = pngRep.pixelsWide == width && pngRep.pixelsHigh == height
     let tiffPixels: Bool = tiffRep.pixelsWide == width && tiffRep.pixelsHigh == height
     // PNG stores whole pixels per metre, so its point size is not exact.
@@ -2482,26 +2503,30 @@ private func k348PasteboardHoldsPicture(_ pasteboard: NSPasteboard, width: Int, 
     let pngHeight: Bool = abs(pngRep.size.height - pointHeight) <= 0.25
     let tiffWidth: Bool = abs(tiffRep.size.width - pointWidth) <= 0.25
     let tiffHeight: Bool = abs(tiffRep.size.height - pointHeight) <= 0.25
-    let topCut: Bool = k348EdgeIsCut(pixels, bottom: false, checkID: checkID)
-    let bottomCut: Bool = k348EdgeIsCut(pixels, bottom: true, checkID: checkID)
-    let contents: Bool = oneItem && hasPNG && hasTIFF && oldTextGone && isPNG
+    let topCut: Bool = k348EdgeIsCut(pngPicture.pixels, bottom: false, checkID: checkID)
+    let bottomCut: Bool = k348EdgeIsCut(pngPicture.pixels, bottom: true, checkID: checkID)
+    let contents: Bool = oneItem && hasPNG && hasTIFF && oldTextGone
+    let pictures: Bool = isPNG && isTIFF && pngSame && tiffSame
     let sizes: Bool = pngPixels && tiffPixels
     let points: Bool = pngWidth && pngHeight && tiffWidth && tiffHeight
     let corners: Bool = topCut && bottomCut
-    let matches: Bool = contents && sizes && points && corners
+    let layout: Bool = sizes && points && corners
+    let matches: Bool = contents && pictures && layout
     if !matches {
-        print("DIAG \(checkID) oneItem=\(oneItem) png=\(hasPNG) tiff=\(hasTIFF) oldTextGone=\(oldTextGone) signature=\(isPNG) pngPixels=\(pngPixels) tiffPixels=\(tiffPixels)")
+        print("DIAG \(checkID) oneItem=\(oneItem) png=\(hasPNG) tiff=\(hasTIFF) oldTextGone=\(oldTextGone) pngPixels=\(pngPixels) tiffPixels=\(tiffPixels)")
+        print("DIAG \(checkID) formats=\(pngPicture.format),\(tiffPicture.format) differences=\(pngDifference),\(tiffDifference) knownSource=\(source != nil)")
         print("DIAG \(checkID) pixels=\(width)x\(height) pngSize=\(pngRep.size) tiffSize=\(tiffRep.size) topCut=\(topCut) bottomCut=\(bottomCut)")
     }
     return matches
 }
 
-private func k348Preferences(_ saved: [String: Any], language: String, advanced: Bool, auto: Bool = false) -> [String: Any] {
+private func k348Preferences(_ saved: [String: Any], language: String, advanced: Bool, auto: Bool = false,
+                             expanded: Bool = false) -> [String: Any] {
     var prefs = saved
     prefs["lang"] = language
     prefs["advanced"] = advanced
     prefs["autoPoll"] = auto
-    prefs["advHistExpanded"] = false
+    prefs["advHistExpanded"] = expanded
     prefs["advHistProduct"] = "claude"
     prefs["monitor_claude"] = true
     prefs["monitor_codex"] = true
@@ -2888,9 +2913,11 @@ private func k348PasteboardChecks(_ check: (Bool, String) -> Void) {
     let points = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
     _ = putText("k348 previous text")
     let written: Bool = writePanelSnapshot(image, size: points, to: pasteboard)
-    let holdsWritten: Bool = k348PasteboardHoldsPicture(pasteboard, width: image.width, height: image.height, checkID: "K348-07 write")
+    let source: K348Pixels? = k348Pixels(image)
+    let holdsPicture: Bool = k348PasteboardHoldsPicture(pasteboard, width: image.width, height: image.height, source: source, checkID: "K348-07 write")
+    let holdsWritten: Bool = source != nil && holdsPicture
     if !written { print("DIAG K348-07 write returned false") }
-    check(written && holdsWritten, "K348-07 one item replaces the previous contents with a PNG and a TIFF at 144 dpi; the PNG decodes with transparent corners")
+    check(written && holdsWritten, "K348-07 one item replaces the previous contents with a real PNG and a real TIFF at 144 dpi; both decode to the picture with transparent corners")
 
     let previous: String = "k348 kept text"
     let count: Int = putText(previous)
@@ -2921,10 +2948,10 @@ private func k348PasteboardChecks(_ check: (Bool, String) -> Void) {
     check(panelCopy, "K348-07 a copy from the panel has the same contents: PNG and TIFF, half as many points as pixels")
 }
 
-/// Runs the main run loop in short steps until `done` or the deadline.
-private func k348RunLoop(until deadline: TimeInterval, done: () -> Bool) {
+/// Runs the main run loop in one mode, in short steps, until `done` or the deadline.
+private func k348RunLoop(until deadline: TimeInterval, mode: RunLoop.Mode = .default, done: () -> Bool) {
     while !done() && ProcessInfo.processInfo.systemUptime < deadline {
-        _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        _ = RunLoop.current.run(mode: mode, before: Date().addingTimeInterval(0.01))
     }
 }
 
@@ -3001,7 +3028,7 @@ private func k348TickChecks(_ check: (Bool, String) -> Void) {
     check(allIgnored, "K348-09 outside the main screen a copy changes neither the pasteboard nor the tick")
 
     // One wait covers the expiry, the restart and the independence from copiedCmd.
-    // A slow Mac fires timers late, never early: only the lower bound is strict.
+    // Times count from the return of the copy, so a slow copy does not matter.
     AppKitSelfTestWatchdog.shared.begin("K348-10 tick expiry")
     view.setMode(.main)
     let command: String = "k348 fixture command"
@@ -3011,24 +3038,46 @@ private func k348TickChecks(_ check: (Bool, String) -> Void) {
     view.copyPanelSnapshot(to: pasteboard)
     let firstRaised: Bool = view.snapshotCopied
     let firstPress: TimeInterval = ProcessInfo.processInfo.systemUptime
-    k348RunLoop(until: firstPress + 0.9) { () -> Bool in false }
+    k348RunLoop(until: firstPress + 0.7) { () -> Bool in false }
     let waited: TimeInterval = ProcessInfo.processInfo.systemUptime - firstPress
     let mayHaveExpired: Bool = waited >= 1.5
     let firstKept: Bool = view.snapshotCopied || mayHaveExpired
-    let secondPress: TimeInterval = ProcessInfo.processInfo.systemUptime
     view.copyPanelSnapshot(to: pasteboard)
     let secondRaised: Bool = view.snapshotCopied
+    let secondPress: TimeInterval = ProcessInfo.processInfo.systemUptime
     let commandWhileRaised: Bool = view.copiedCmd == command
-    k348RunLoop(until: secondPress + 3) { () -> Bool in !view.snapshotCopied }
-    let lasted: TimeInterval = ProcessInfo.processInfo.systemUptime - secondPress
+    k348RunLoop(until: secondPress + 1.3) { () -> Bool in false }
+    let checkedAt: TimeInterval = ProcessInfo.processInfo.systemUptime - secondPress
+    // A stalled Mac may wake only after the proper expiry: then being down is correct.
+    let mayHaveEnded: Bool = checkedAt >= 1.55
+    let stillUp: Bool = view.snapshotCopied || mayHaveEnded
+    k348RunLoop(until: secondPress + 2.2) { () -> Bool in !view.snapshotCopied }
+    let endedAt: TimeInterval = ProcessInfo.processInfo.systemUptime - secondPress
     let expired: Bool = !view.snapshotCopied
-    let restarted: Bool = lasted >= 1.5
     let bothRaised: Bool = firstRaised && secondRaised
-    if !bothRaised || !firstKept || !expired || !restarted {
-        print("DIAG K348-10 firstRaised=\(firstRaised) firstKept=\(firstKept) waited=\(waited) secondRaised=\(secondRaised) expired=\(expired) lasted=\(lasted)")
+    if !bothRaised || !firstKept || !stillUp || !expired {
+        print("DIAG K348-10 firstRaised=\(firstRaised) firstKept=\(firstKept) waited=\(waited) secondRaised=\(secondRaised) stillUp=\(stillUp) at=\(checkedAt) expired=\(expired) at=\(endedAt)")
     }
-    check(bothRaised && firstKept && expired, "K348-10 the tick stays up at first and goes out by itself")
-    check(secondRaised && restarted, "K348-10 a repeated copy restarts the 1.6 s of the tick")
+    check(bothRaised && firstKept && expired, "K348-10 the tick stays up at first and is out 2.2 s after the last copy")
+    check(secondRaised && stillUp, "K348-10 a repeated copy restarts the tick: it is still up 1.3 s later")
+
+    // Holding a control or the scroller runs the loop in the tracking mode only.
+    AppKitSelfTestWatchdog.shared.begin("K348-25 tick while tracking")
+    view.copyPanelSnapshot(to: pasteboard)
+    let trackingRaised: Bool = view.snapshotCopied
+    // The test's own .common timer tells a product failure from a run loop that serves no timers here.
+    let probe = Timer(timeInterval: 0.05, repeats: false) { (_: Timer) -> Void in }
+    RunLoop.main.add(probe, forMode: .common)
+    let trackingStart: TimeInterval = ProcessInfo.processInfo.systemUptime
+    k348RunLoop(until: trackingStart + 2.1, mode: .eventTracking) { () -> Bool in !view.snapshotCopied }
+    let trackingEnded: TimeInterval = ProcessInfo.processInfo.systemUptime - trackingStart
+    let trackingExpired: Bool = !view.snapshotCopied
+    let probeFired: Bool = !probe.isValid   // a one-shot timer invalidates itself after firing
+    probe.invalidate()
+    if !trackingRaised || !trackingExpired {
+        print("DIAG K348-25 raised=\(trackingRaised) expired=\(trackingExpired) at=\(trackingEnded) probeFired=\(probeFired)")
+    }
+    check(trackingRaised && trackingExpired, "K348-25 the tick also expires while a control is tracking the mouse")
 
     let commandAfterExpiry: Bool = view.copiedCmd == command
     let timerUntouched: Bool = view.copiedTimer === commandTimer && commandTimer.isValid
@@ -3064,34 +3113,42 @@ private func renderK348SnapshotPreviews(previewDir: URL, check: (Bool, String) -
     }
     var inputs = K348Inputs()
     inputs.interval = 1800
+    func render(_ name: String, language: String, advanced: Bool, expanded: Bool = false, views: [AccountView]) {
+        AppKitSelfTestWatchdog.shared.begin("K348 " + name)
+        defaults.setVolatileDomain(k348Preferences(saved, language: language, advanced: advanced, expanded: expanded),
+            forName: UserDefaults.argumentDomain)
+        let frame = k348Frame(views, now: C3_PREVIEW_NOW, language: language)
+        let rows: Int = Int(ceil(k348Height(frame, advanced: advanced) * 2))
+        pasteboard.clearContents()
+        var copied: Bool = false
+        var source: K348Pixels? = nil
+        if let image = k348Snapshot(frame, inputs: inputs) {
+            let points = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
+            source = k348Pixels(image)
+            copied = writePanelSnapshot(image, size: points, to: pasteboard)
+        }
+        let known: Bool = copied && source != nil
+        let holds: Bool = known && k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, source: source, checkID: "K348-PNG " + name)
+        // The file is exactly the PNG that a paste would receive.
+        var stored: Bool = false
+        if ready, holds, let png = pasteboard.data(forType: .png) {
+            let file = directory.appendingPathComponent(name)
+            let wrote: Bool = (try? png.write(to: file, options: .atomic)) != nil
+            let readBack: Data? = try? Data(contentsOf: file)
+            let sameBytes: Bool = readBack == png
+            stored = wrote && sameBytes
+        }
+        if !stored { print("DIAG K348-PNG \(name) directory=\(ready) copied=\(copied) holds=\(holds) rows=\(rows)") }
+        check(stored, "K348-PNG " + name)
+    }
     for advanced in [false, true] {
         for language in ["ru", "en"] {
             let mode: String = advanced ? "advanced" : "simple"
-            let name: String = "k348-snapshot-\(mode)-\(language).png"
-            AppKitSelfTestWatchdog.shared.begin("K348 " + name)
-            defaults.setVolatileDomain(k348Preferences(saved, language: language, advanced: advanced), forName: UserDefaults.argumentDomain)
-            let frame = k348Frame(k348Pair(), now: C3_PREVIEW_NOW, language: language)
-            let rows: Int = Int(ceil(k348Height(frame, advanced: advanced) * 2))
-            pasteboard.clearContents()
-            var copied: Bool = false
-            if let image = k348Snapshot(frame, inputs: inputs) {
-                let points = NSSize(width: CGFloat(image.width) / 2, height: CGFloat(image.height) / 2)
-                copied = writePanelSnapshot(image, size: points, to: pasteboard)
-            }
-            let holds: Bool = copied && k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, checkID: "K348-PNG " + name)
-            // The file is exactly the PNG that a paste would receive.
-            var stored: Bool = false
-            if ready, holds, let png = pasteboard.data(forType: .png) {
-                let file = directory.appendingPathComponent(name)
-                let wrote: Bool = (try? png.write(to: file, options: .atomic)) != nil
-                let readBack: Data? = try? Data(contentsOf: file)
-                let sameBytes: Bool = readBack == png
-                stored = wrote && sameBytes
-            }
-            if !stored { print("DIAG K348-PNG \(name) directory=\(ready) copied=\(copied) holds=\(holds) rows=\(rows)") }
-            check(stored, "K348-PNG " + name)
+            render("k348-snapshot-\(mode)-\(language).png", language: language, advanced: advanced, views: k348Pair())
         }
     }
+    render("k348-snapshot-history-ru.png", language: "ru", advanced: true, expanded: true,
+           views: k348HistoryViews(now: C3_PREVIEW_NOW, zone: C3_PREVIEW_ZONE))
 }
 
 // 3.4.8, part 2: the snapshot button in the header. Slots are in top-origin points.
@@ -3163,6 +3220,18 @@ private extension K348Pixels {
             let first: Int = channel(x, y, index)
             let second: Int = channel(otherX, otherY, index)
             largest = max(largest, abs(first - second))
+        }
+        return largest
+    }
+    /// The largest difference of any byte; nil when the sizes differ.
+    func largestDifference(from other: K348Pixels) -> Int? {
+        let sameWidth: Bool = width == other.width
+        let sameHeight: Bool = height == other.height
+        guard sameWidth, sameHeight else { return nil }
+        var largest: Int = 0
+        for index in bytes.indices {
+            let difference: Int = abs(Int(bytes[index]) - Int(other.bytes[index]))
+            if difference > largest { largest = difference }
         }
         return largest
     }
@@ -3595,6 +3664,227 @@ private func k348ButtonChecks(_ check: (Bool, String) -> Void) {
     check(assignsOnChange && quiet, "K348-20 the button's tooltip is assigned only when its text changes")
 }
 
+/// A real press and release through NSApplication, always as a pair: a press alone
+/// leaves the button's tracking loop waiting forever. The release is queued first.
+private func k348SendClick(at point: CGPoint, in window: NSWindow, number: Int) -> Bool {
+    let timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
+    guard let press = NSEvent.mouseEvent(with: .leftMouseDown, location: point, modifierFlags: [],
+              timestamp: timestamp, windowNumber: window.windowNumber, context: nil,
+              eventNumber: number, clickCount: 1, pressure: 1),
+          let release = NSEvent.mouseEvent(with: .leftMouseUp, location: point, modifierFlags: [],
+              timestamp: timestamp + 0.01, windowNumber: window.windowNumber, context: nil,
+              eventNumber: number, clickCount: 1, pressure: 0) else { return false }
+    NSApp.postEvent(release, atStart: false)
+    NSApp.sendEvent(press)
+    // Clear the queued release if the recipient returned without tracking.
+    while let queued = NSApp.nextEvent(matching: .leftMouseUp, until: Date.distantPast, inMode: .default, dequeue: true) {
+        NSApp.sendEvent(queued)
+        let sameWindow: Bool = queued.windowNumber == release.windowNumber
+        let sameNumber: Bool = queued.eventNumber == release.eventNumber
+        if sameWindow && sameNumber { break }
+    }
+    return true
+}
+
+private func k348ClickChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348 open panel for clicks")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    let policy = NSApp.activationPolicy()
+    let pasteboard = k348Pasteboard()
+    let controller = PanelController()
+    let view = controller.view, window = controller.panel
+    view.snapshotPasteboard = pasteboard   // before anything can click the button
+    window.isReleasedWhenClosed = false
+    _ = NSApp.setActivationPolicy(.accessory)
+    defer {
+        view.mode = .settings
+        window.close()
+        pasteboard.releaseGlobally()
+        _ = NSApp.setActivationPolicy(policy)
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = k348Pair()
+    let empty = LimitData(present: false)
+    view.claude = empty
+    view.codex = empty
+    /// Both handlers write to snapshotPasteboard. No click is sent unless it is the test's own.
+    func isIsolated() -> Bool {
+        let own: Bool = view.snapshotPasteboard.name == pasteboard.name
+        let notGeneral: Bool = view.snapshotPasteboard.name != NSPasteboard.Name.general
+        return own && notGeneral
+    }
+
+    var actionOK: Bool = true
+    var mouseOK: Bool = true
+    var number: Int = 0
+    for advanced in [false, true] {
+        let mode: String = advanced ? "Advanced" : "Simple"
+        AppKitSelfTestWatchdog.shared.begin("K348-21 performClick " + mode)
+        defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: advanced), forName: UserDefaults.argumentDomain)
+        view.setMode(.main)
+        window.orderFrontRegardless()
+        let drew: Bool = k348DrawView(view)
+        let rows: Int = Int(ceil(mainPanelHeight(empty, empty) * 2))
+        guard drew, window.isVisible, isIsolated(), let button = k348SnapshotButtons(view).first else {
+            print("DIAG K348-21 \(mode) drew=\(drew) visible=\(window.isVisible) isolated=\(isIsolated()) buttons=\(k348SnapshotButtons(view).count)")
+            actionOK = false
+            mouseOK = false
+            continue
+        }
+        // AppKit does not document how far one write moves changeCount: measure it.
+        let countBefore: Int = pasteboard.changeCount
+        view.copyPanelSnapshot(to: pasteboard)
+        let oneWrite: Int = pasteboard.changeCount - countBefore
+        view.clearSnapshotCopied()
+
+        pasteboard.clearContents()
+        pasteboard.setString("k348 previous text", forType: .string)
+        let actionBefore: Int = pasteboard.changeCount
+        button.performClick(nil)
+        let actionWrites: Int = pasteboard.changeCount - actionBefore
+        let actionRaised: Bool = view.snapshotCopied
+        let actionOnce: Bool = oneWrite > 0 && actionWrites == oneWrite
+        let actionPicture: Bool = k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, checkID: "K348-21 " + mode)
+        let actionMatches: Bool = actionRaised && actionOnce && actionPicture
+        if !actionMatches {
+            print("DIAG K348-21 \(mode) raised=\(actionRaised) writes=\(actionWrites) oneWrite=\(oneWrite) picture=\(actionPicture)")
+        }
+        actionOK = actionOK && actionMatches
+        view.clearSnapshotCopied()
+
+        AppKitSelfTestWatchdog.shared.begin("K348-22 mouse click " + mode)
+        pasteboard.clearContents()
+        pasteboard.setString("k348 previous text", forType: .string)
+        let center = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
+        let receiver: NSView? = view.hitTest(button.convert(center, to: view.superview))
+        let hitsButton: Bool = receiver === button
+        let mouseBefore: Int = pasteboard.changeCount
+        number += 1
+        let sent: Bool = isIsolated() && k348SendClick(at: button.convert(center, to: nil), in: window, number: number)
+        let mouseWrites: Int = pasteboard.changeCount - mouseBefore
+        let mouseRaised: Bool = view.snapshotCopied
+        let mouseOnce: Bool = oneWrite > 0 && mouseWrites == oneWrite
+        let mousePicture: Bool = k348PasteboardHoldsPicture(pasteboard, width: 720, height: rows, checkID: "K348-22 " + mode)
+        let delivered: Bool = hitsButton && sent && mouseRaised
+        let mouseMatches: Bool = delivered && mouseOnce && mousePicture
+        if !mouseMatches {
+            print("DIAG K348-22 \(mode) hitsButton=\(hitsButton) receiver=\(String(describing: receiver)) sent=\(sent) raised=\(mouseRaised) writes=\(mouseWrites) oneWrite=\(oneWrite) picture=\(mousePicture)")
+        }
+        mouseOK = mouseOK && mouseMatches
+        view.clearSnapshotCopied()
+    }
+    check(actionOK, "K348-21 the native button's action copies one picture and raises the tick in both views")
+    check(mouseOK, "K348-22 a real click on the button writes the picture exactly once in both views")
+
+    // The run loop does not turn between the copy and the reopening, so the
+    // tick's own timer cannot be what clears it.
+    AppKitSelfTestWatchdog.shared.begin("K348-24 quick reopen")
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: false), forName: UserDefaults.argumentDomain)
+    view.setMode(.main)
+    window.orderFrontRegardless()
+    view.copyPanelSnapshot(to: pasteboard)
+    let raised: Bool = view.snapshotCopied
+    controller.hide()
+    let hidden: Bool = !window.isVisible
+    let clearedByHide: Bool = !view.snapshotCopied
+    view.setMode(.main)
+    window.orderFrontRegardless()
+    let reopened: Bool = window.isVisible
+    let lowAfterReopen: Bool = !view.snapshotCopied
+    let named: Bool = k348DrawView(view) && k348SnapshotButtons(view).first?.toolTip == "Скопировать снимок панели"
+    let cycle: Bool = raised && hidden && reopened
+    let cleared: Bool = clearedByHide && lowAfterReopen && named
+    if !cycle || !cleared {
+        print("DIAG K348-24 raised=\(raised) hidden=\(hidden) reopened=\(reopened) clearedByHide=\(clearedByHide) low=\(lowAfterReopen) named=\(named)")
+    }
+    check(cycle && cleared, "K348-24 a panel closed and opened again before the tick expires shows the camera")
+}
+
+/// The pair with 35 days of synthetic usage that ends on the day of `now`.
+private func k348HistoryViews(now: Date, zone: TimeZone) -> [AccountView] {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = zone
+    let formatter = DateFormatter()
+    formatter.calendar = calendar
+    formatter.timeZone = zone
+    formatter.locale = Locale(identifier: "en_US_POSIX")
+    formatter.dateFormat = "yyyy-MM-dd"
+    var views: [AccountView] = k348Pair()
+    for back in 0..<35 {
+        guard let date = calendar.date(byAdding: .day, value: -back, to: now) else { continue }
+        let key: String = formatter.string(from: date)
+        let step: Int = back % 7 + 1
+        views[0].usageDays[key] = ["claude-opus": DayModelUsage(input: 900_000 * step, output: 90_000 * step, turns: step)]
+        views[1].usageDays[key] = ["gpt-6.1-sol": DayModelUsage(input: 700_000 * step, output: 50_000 * step, turns: step)]
+    }
+    return views
+}
+
+private func k348HistoryChecks(_ check: (Bool, String) -> Void) {
+    AppKitSelfTestWatchdog.shared.begin("K348-23 expanded history")
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW, savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    let pasteboard = k348Pasteboard()
+    defer {
+        pasteboard.releaseGlobally()
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    let views: [AccountView] = k348HistoryViews(now: Date(), zone: TimeZone.current)
+    SYNC_PREVIEW = k346SettingsSync(machineCount: 1, now: Date())
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = views
+    let empty = LimitData(present: false)
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: true), forName: UserDefaults.argumentDomain)
+    let collapsedHeight: CGFloat = mainPanelHeight(empty, empty)
+    defaults.setVolatileDomain(k348Preferences(saved, language: "ru", advanced: true, expanded: true), forName: UserDefaults.argumentDomain)
+    let expandedHeight: CGFloat = mainPanelHeight(empty, empty)
+    let taller: Bool = expandedHeight >= collapsedHeight + 60
+    let index: UsageIndex = historyPreviewIndex(views)
+    let usedDays: Int = dailyUsage("claude", days: 35, index: index).filter { (day: DayUsage) -> Bool in day.tokens > 0 }.count
+    let hasUsage: Bool = usedDays >= 30
+
+    let full = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: ceil(expandedHeight)))
+    let small = LimitsPanelView(frame: CGRect(x: 0, y: 0, width: PANEL_W, height: 300))
+    for view in [full, small] {
+        view.snapshotPasteboard = pasteboard
+        view.claude = empty
+        view.codex = empty
+    }
+    let overflow: Bool = small.bounds.height + 60 <= expandedHeight
+    let expectedRows: Int = Int(ceil(expandedHeight * 2))
+    // The full-height view draws the panel on the screen's own path. Two equal
+    // drawings around the copy rule out a minute boundary, as in K348-04.
+    var stable: Bool = false
+    var rows: Int = -1
+    var difference: Int = -1
+    for _ in 0..<3 {
+        guard !stable, let before = k348DrawnView(full) else { break }
+        pasteboard.clearContents()
+        small.copyPanelSnapshot(to: pasteboard)
+        guard small.snapshotCopied, let png = pasteboard.data(forType: .png),
+              let picture = k348Decode(png)?.pixels, let after = k348DrawnView(full) else { break }
+        stable = before.same(as: after)
+        rows = picture.height
+        difference = picture.largestDifference(from: before) ?? -1
+    }
+    small.clearSnapshotCopied()
+    let rowsOK: Bool = rows == expectedRows
+    let sameOK: Bool = difference >= 0 && difference <= K348_CODEC_TOLERANCE
+    let fixtureOK: Bool = taller && hasUsage && overflow
+    let pictureOK: Bool = stable && rowsOK && sameOK
+    if !fixtureOK || !pictureOK {
+        print("DIAG K348-23 collapsed=\(collapsedHeight) expanded=\(expandedHeight) usedDays=\(usedDays) overflow=\(overflow) stable=\(stable) rows=\(rows) expectedRows=\(expectedRows) difference=\(difference)")
+    }
+    check(fixtureOK && pictureOK, "K348-23 with the history open the picture is the whole expanded panel, as drawn at full height")
+}
+
 private func renderK348HeaderPreviews(previewDir: URL, check: (Bool, String) -> Void) {
     let directory = previewDir.deletingLastPathComponent().appendingPathComponent("ccl-k348-previews", isDirectory: true)
     let ready: Bool = (try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)) != nil
@@ -3630,6 +3920,8 @@ private func k348SnapshotChecks(previewDir: URL, check: (Bool, String) -> Void) 
     renderK348SnapshotPreviews(previewDir: previewDir, check: check)
     k348HeaderChecks(check)
     k348ButtonChecks(check)
+    k348ClickChecks(check)
+    k348HistoryChecks(check)
     renderK348HeaderPreviews(previewDir: previewDir, check: check)
 }
 
