@@ -7895,6 +7895,62 @@ func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, copy c: C
     return hits
 }
 
+// MARK: - Panel snapshot
+
+let PANEL_SNAPSHOT_SCALE: CGFloat = 2   // pixels per point, i.e. 144 dpi
+
+/// Draw the whole main panel, in the current view, on a transparent sRGB bitmap. This is a redraw,
+/// not a screen capture: a panel that scrolls on a small screen comes out complete, and macOS
+/// has no Screen Recording permission to ask for.
+func renderPanelSnapshot(claude: LimitData, codex: LimitData, interval: TimeInterval, updated: Date?,
+                         about: AboutState, autoIntervals: [String: TimeInterval],
+                         frame: RemoteAccountFrame) -> CGImage? {
+    // The height and the drawing must read the same accounts and clock.
+    let previousFrame: RemoteAccountFrame? = REMOTE_ACCOUNT_FRAME
+    REMOTE_ACCOUNT_FRAME = frame
+    defer { REMOTE_ACCOUNT_FRAME = previousFrame }
+
+    let scale: CGFloat = PANEL_SNAPSHOT_SCALE
+    let height: CGFloat = mainPanelHeight(claude, codex)
+    guard height.isFinite, height > 0 else { return nil }
+    let size = CGSize(width: PANEL_W, height: height)
+    let pixelWidth: Int = Int(ceil(size.width * scale))
+    let pixelHeight: Int = Int(ceil(size.height * scale))
+    let alphaInfo: UInt32 = CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let ctx = CGContext(data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8,
+                              bytesPerRow: 0, space: space, bitmapInfo: alphaInfo) else { return nil }
+    // The origin is at the bottom, so the rounded-up part of a fractional height goes below the panel.
+    let spare: CGFloat = CGFloat(pixelHeight) - size.height * scale
+    ctx.translateBy(x: 0, y: spare)
+    ctx.scaleBy(x: scale, y: scale)
+    if advancedEnabled() {
+        _ = drawAdvanced(ctx, size: size, claude: claude, codex: codex, interval: interval,
+                         updated: updated, about: about, autoIntervals: autoIntervals)
+    } else {
+        _ = drawPanel(ctx, size: size, claude: claude, codex: codex, interval: interval,
+                      updated: updated, about: about, autoIntervals: autoIntervals)
+    }
+    return ctx.makeImage()
+}
+
+/// Replace the pasteboard contents with one picture, offered as PNG and TIFF. `size` is in points:
+/// it sets the resolution, so a 2x picture is pasted at the panel's own size.
+func writePanelSnapshot(_ image: CGImage, size: NSSize, to pasteboard: NSPasteboard = .general) -> Bool {
+    guard size.width > 0, size.height > 0 else { return false }
+    let bitmap = NSBitmapImageRep(cgImage: image)
+    bitmap.size = size
+    guard let png = bitmap.representation(using: .png, properties: [:]),
+          let tiff = bitmap.tiffRepresentation else { return false }
+    let item = NSPasteboardItem()
+    let hasPNG: Bool = item.setData(png, forType: .png)
+    let hasTIFF: Bool = item.setData(tiff, forType: .tiff)
+    guard hasPNG, hasTIFF else { return false }
+    // Clear only now: a failure above leaves the previous contents in place.
+    pasteboard.clearContents()
+    return pasteboard.writeObjects([item])
+}
+
 // MARK: - Panel view + window
 
 private final class QuotaActionButton: NSButton {
@@ -7957,10 +8013,15 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     var onAutoSummary: (() -> String)?
     var onProductsChanged: (() -> Void)?
     var onViewChanged: (() -> Void)?     // Simple ↔ Advanced switched
-    var mode: PanelMode = .main
+    var mode: PanelMode = .main {
+        didSet { if mode != .main { clearSnapshotCopied() } }
+    }
     // Walkthroughs: which command was just copied (transient tick)
     var copiedCmd: String?
     var copiedTimer: Timer?
+    // Main screen: the panel picture was just copied (transient tick)
+    private(set) var snapshotCopied = false
+    private var snapshotTimer: Timer?
     // "What's new" screen state
     var notes: [ReleaseNote] = []
     var notesLoading = false
@@ -8206,6 +8267,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     @objc private func quotaButtonClicked(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         if id == "refresh" { onRefresh?() }
+        else if id == "snapshot" { copyPanelSnapshot() }
         else if id.hasPrefix("syncsettings:") { showGitHubSettings() }
         else if id == "allowquota:claude" { onClaudePermission?(true) }
         else if id == "cancelquota:claude" { onClaudePermission?(false) }
@@ -8425,6 +8487,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             if h.id == "refresh" && monitoringPaused() && !remoteRefreshAvailable(claude, codex) { return }
             switch h.id {
             case "refresh": onRefresh?()
+            case "snapshot": copyPanelSnapshot()
             case "allowquota:claude": onClaudePermission?(true)
             case "cancelquota:claude": onClaudePermission?(false)
             case "quit": onQuit?()
@@ -8567,6 +8630,36 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             self?.copiedCmd = nil
             self?.needsDisplay = true
         }
+    }
+
+    /// Put a picture of the whole main panel on the clipboard and raise `snapshotCopied` for a moment.
+    func copyPanelSnapshot(to pasteboard: NSPasteboard = .general) {
+        guard mode == .main else { return }
+        let frame: RemoteAccountFrame = captureAccountFrame(claude, codex, now: Date())
+        let image: CGImage? = renderPanelSnapshot(claude: claude, codex: codex, interval: interval, updated: updated,
+                                                  about: about, autoIntervals: autoIntervals, frame: frame)
+        var copied: Bool = false
+        if let image = image {
+            // From the pixels, not the panel height: exactly 144 dpi even when the height was rounded up.
+            let width: CGFloat = CGFloat(image.width) / PANEL_SNAPSHOT_SCALE
+            let height: CGFloat = CGFloat(image.height) / PANEL_SNAPSHOT_SCALE
+            copied = writePanelSnapshot(image, size: NSSize(width: width, height: height), to: pasteboard)
+        }
+        clearSnapshotCopied()   // a repeated click restarts the tick; a failed one ends it
+        guard copied else { NSSound.beep(); return }
+        snapshotCopied = true
+        needsDisplay = true
+        snapshotTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: false) { [weak self] (_: Timer) -> Void in
+            self?.clearSnapshotCopied()
+        }
+    }
+
+    private func clearSnapshotCopied() {
+        snapshotTimer?.invalidate()
+        snapshotTimer = nil
+        guard snapshotCopied else { return }
+        snapshotCopied = false
+        needsDisplay = true
     }
 }
 
