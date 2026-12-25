@@ -185,7 +185,7 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.7 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.8 and **Linux 0.5.2**.
 
 - **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages, or weekly only when the account has no 5-hour window.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
@@ -197,6 +197,7 @@ Refresh and interval instructions cover macOS 3.4.7 and **Linux 0.5.2**.
 - **Claude and Codex reset credits** — in Simple view, a ⟳ count appears in the Claude card header (the model percentage stays below the ring) and in the opening of the Codex ring; Advanced view shows **Resets in reserve**. Claude's count comes from the account signed in on this Mac and is shown only when the server reports it; the public Linux 0.5.2 publisher does not send it, and the app only displays it — use Claude resets at claude.ai → Settings → Usage.
 - **Color warnings** — numbers and gauges turn amber at ≥50% and red at ≥80% of a limit.
 - **Detailed popover** — click the tray icon for ring gauges, exact percentages, and reset times.
+- **Panel snapshot (macOS)** — click the camera to the left of the gear in Simple or Advanced view to copy the entire panel as an image, including content hidden by scrolling. The snapshot follows the window boundary, with no shadow and transparency outside the rounded corners; no Screen Recording permission is needed.
 - **Click a card** to open the relevant limits page in your browser; a Claude Code or Codex card from another machine that needs sign-in opens **Sign in on &lt;machine&gt;** in the panel.
 - **Choose what this Mac polls.** Settings → **Poll on this computer** offers independent Claude Code and Codex switches in both panel views. A product that is off is not polled and its sign-in and logs are not read on this Mac; its usage from this Mac is excluded from new sync uploads. Accounts of that product from other computers stay visible. Existing local history is kept; re-enabling catches up from the logs. The choice is saved per computer.
 - **One or both** — if only Claude Code or only Codex is set up, the tray and popover collapse to a single row / single card.
@@ -300,7 +301,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.7.dmg` from the [macOS 3.4.7 release](../../releases/tag/v3.4.7).
+1. Download `ClaudeCodexLimits-3.4.8.dmg` from the [macOS 3.4.8 release](../../releases/tag/v3.4.8).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -342,7 +343,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.7.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.8.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -356,7 +357,7 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.7 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.8 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
 - **Click a card** → open that product's limits page in the browser; on the Mac, a Claude Code or Codex card from another machine that needs sign-in opens instructions for that machine in the panel.
@@ -376,7 +377,7 @@ Opening the panel in Auto keeps its schedule. Errors and cached responses extend
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.7.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.8.dmg
 ```
 
 ## Project layout
