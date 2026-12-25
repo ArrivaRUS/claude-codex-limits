@@ -4924,7 +4924,7 @@ enum PanelMode: Equatable {
         return isSettings || isSounds
     }
 }
-let APP_VERSION = "3.4.7"
+let APP_VERSION = "3.4.8"
 let APP_AUTHOR = "Alex Kovalev"
 /// Poll only at one of the offered intervals. Old 1/5-minute settings migrate to 30 minutes.
 let POLL_DEFAULT: TimeInterval = 1800
