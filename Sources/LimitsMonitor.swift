@@ -4594,7 +4594,8 @@ struct Hit {
     var tooltip: String? = nil
 }
 func isQuotaAction(_ id: String) -> Bool {
-    id == "refresh" || id.hasPrefix("syncsettings:") || ["retryquota:", "restorequota:", "allowquota:", "cancelquota:"].contains { id.hasPrefix($0) }
+    let isHeaderButton: Bool = id == "refresh" || id == "snapshot"
+    return isHeaderButton || id.hasPrefix("syncsettings:") || ["retryquota:", "restorequota:", "allowquota:", "cancelquota:"].contains { id.hasPrefix($0) }
 }
 /// Inline actions precede their enclosing card; passive feedback never consumes a click.
 func panelHit(at point: CGPoint, hits: [Hit]) -> Hit? {
@@ -4615,6 +4616,8 @@ let PANEL_H: CGFloat = 286
 /// Identity colour of a per-model weekly limit — a third hue alongside session-blue and
 /// weekly-purple.
 let SCOPED_COLOR = NSColor(srgbRed: 0.20, green: 0.85, blue: 0.70, alpha: 1)
+/// The "just copied" tick: a walkthrough command and the panel picture.
+let COPIED_COLOR = NSColor(srgbRed: 0.3, green: 0.8, blue: 0.45, alpha: 1)
 
 /// Severity ramp for a per-model limit — deliberately NOT the shared amber/red ramp.
 /// The weekly limit goes amber then red as well, and two identically coloured readings on
@@ -5884,9 +5887,9 @@ func drawQuotaCardFooter(_ ctx: CGContext, card: CGRect, data: LimitData, produc
 }
 func drawPanel(_ ctx: CGContext, size: CGSize, claude: LimitData, codex: LimitData,
                interval: TimeInterval, updated: Date?, about: AboutState = AboutState(),
-               autoIntervals: [String: TimeInterval] = [:]) -> [Hit] {
+               autoIntervals: [String: TimeInterval] = [:], snapshotCopied: Bool = false) -> [Hit] {
     drawPanelBody(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated,
-                  about: about, autoIntervals: autoIntervals)
+                  about: about, autoIntervals: autoIntervals, snapshotCopied: snapshotCopied)
 }
 struct AdvancedDrawElement {
     var id: String
@@ -5897,14 +5900,27 @@ struct AdvancedDrawElement {
 }
 func drawAdvanced(_ ctx: CGContext, size: CGSize, claude: LimitData, codex: LimitData,
                   interval: TimeInterval, updated: Date?, about: AboutState = AboutState(),
-                  autoIntervals: [String: TimeInterval] = [:],
+                  autoIntervals: [String: TimeInterval] = [:], snapshotCopied: Bool = false,
                   record: ((AdvancedDrawElement) -> Void)? = nil) -> [Hit] {
     drawAdvancedBody(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated,
-                     about: about, autoIntervals: autoIntervals, record: record)
+                     about: about, autoIntervals: autoIntervals, snapshotCopied: snapshotCopied, record: record)
+}
+
+/// The header button that copies a picture of the panel, the same in both views. A tick
+/// replaces the camera for a moment after a copy.
+private func drawSnapshotButton(_ ctx: CGContext, in rect: CGRect, copied: Bool) -> Hit {
+    if copied {
+        drawSF(ctx, "checkmark", in: rect.insetBy(dx: 4, dy: 4), COPIED_COLOR, weight: .semibold)
+    } else {
+        let textMid: NSColor = gray(1, 0.5)   // the gear's ink
+        drawSF(ctx, "camera", in: rect.insetBy(dx: 3, dy: 3), textMid)
+    }
+    return Hit(id: "snapshot", rect: rect)
 }
 
 private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, codex: LimitData,
-               interval: TimeInterval, updated: Date?, about: AboutState, autoIntervals: [String: TimeInterval] = [:]) -> [Hit] {
+               interval: TimeInterval, updated: Date?, about: AboutState, autoIntervals: [String: TimeInterval] = [:],
+               snapshotCopied: Bool = false) -> [Hit] {
     let W = size.width, H = size.height
     var hits: [Hit] = []
     let cs = CGColorSpaceCreateDeviceRGB()
@@ -5996,13 +6012,15 @@ private func drawPanelBody(_ ctx: CGContext, size: CGSize, claude: LimitData, co
     let subtitle = remoteSimplePanelSubtitle(prods.map { $0.1 }, paused: monitoringPaused(), language: appLang())
     if let img = loadCGImage(assetPath("appicon.png")) { ctx.draw(img, in: rectTL(pad, pad - 1, 30, 30)) }
     text(attr(tr("Лимиты", "Limits"), 15, .semibold, textHi), x: pad + 40, topY: pad - 1)
-    text(fitAttr(subtitle, maxW: W - pad * 2 - 100) { attr($0, 11, .regular, textLo) }, x: pad + 40, topY: pad + 17)
+    text(fitAttr(subtitle, maxW: W - pad * 2 - 126) { attr($0, 11, .regular, textLo) }, x: pad + 40, topY: pad + 17)
     let refreshRect = rectTL(W - pad - 24, pad - 2, 24, 24)
     drawSF(ctx, "arrow.clockwise", in: refreshRect.insetBy(dx: 4, dy: 4), (monitoringPaused() && !remoteRefreshAvailable(claude, codex)) ? gray(1, 0.22) : textMid, weight: .semibold)
     hits.append(Hit(id: "refresh", rect: refreshRect))
     let gearRect = rectTL(W - pad - 24 - 26, pad - 2, 24, 24)
     drawSF(ctx, "gearshape", in: gearRect.insetBy(dx: 3, dy: 3), textMid)
     hits.append(Hit(id: "settings", rect: gearRect))
+    let snapshotRect = rectTL(gearRect.minX - 26, pad - 2, 24, 24)
+    hits.append(drawSnapshotButton(ctx, in: snapshotRect, copied: snapshotCopied))
     // badge: an update is available / downloading / ready → flag the gear
     if about.availVersion != nil || about.phase != .idle {
         let badge = CGRect(x: gearRect.maxX - 6, y: gearRect.maxY - 6, width: 7, height: 7)
@@ -6560,11 +6578,12 @@ func advVerdict(_ row: AdvRow, asOf: Date?) -> String {
 @discardableResult
 private func drawAdvancedBody(_ ctx: CGContext, size: CGSize, claude: LimitData, codex: LimitData,
                   interval: TimeInterval, updated: Date?, about: AboutState, autoIntervals: [String: TimeInterval] = [:],
-                  record: ((AdvancedDrawElement) -> Void)? = nil) -> [Hit] {
+                  snapshotCopied: Bool = false, record: ((AdvancedDrawElement) -> Void)? = nil) -> [Hit] {
     let scene = advancedSceneLayout(claude, codex)
     if scene.subscriptions.isEmpty && scene.cards.isEmpty {
         return drawPanelBody(ctx, size: size, claude: LimitData(present: false), codex: LimitData(present: false),
-                         interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
+                         interval: interval, updated: updated, about: about, autoIntervals: autoIntervals,
+                         snapshotCopied: snapshotCopied)
     }
     let W = size.width, H = size.height
     var hits: [Hit] = []
@@ -6669,11 +6688,13 @@ private func drawAdvancedBody(_ ctx: CGContext, size: CGSize, claude: LimitData,
         roundFill(rectTL(x, ly + 4, 16, 5), 2.5, gray(1, 0.30)   /* neutral: the tail takes each row's own colour */); x += 16 + 4
         textC(attr(tr("прогноз к сбросу", "forecast to reset"), 10.5, .regular, textMid), x: x, topY: ly, h: lh)
     }
-    let gearRect = rectTL(294, 21, 24, 24), refreshRect = rectTL(324, 21, 24, 24)
+    let gearRect = rectTL(298, 21, 24, 24), refreshRect = rectTL(324, 21, 24, 24)
     drawSF(ctx, "gearshape", in: gearRect.insetBy(dx: 3, dy: 3), textMid)
     drawSF(ctx, "arrow.clockwise", in: refreshRect.insetBy(dx: 4, dy: 4), (monitoringPaused() && !remoteRefreshAvailable(claude, codex)) ? gray(1, 0.22) : textMid, weight: .semibold)
     hits.append(Hit(id: "settings", rect: gearRect))
     hits.append(Hit(id: "refresh", rect: refreshRect))
+    let snapshotRect = rectTL(272, 21, 24, 24)
+    hits.append(drawSnapshotButton(ctx, in: snapshotRect, copied: snapshotCopied))
     if about.availVersion != nil || about.phase != .idle {
         let badge = CGRect(x: gearRect.maxX - 5, y: gearRect.maxY - 5, width: 7, height: 7)
         ctx.setFillColor(cg(gray(0.10, 1))); ctx.fillEllipse(in: badge.insetBy(dx: -1.5, dy: -1.5))
@@ -7783,7 +7804,6 @@ func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, copy c: C
     let cs = CGColorSpaceCreateDeviceRGB()
     let textHi = gray(1, 0.95), textMid = gray(1, 0.5), textLo = gray(1, 0.4)
     let blue = NSColor(srgbRed: 0.34, green: 0.62, blue: 1.0, alpha: 1)
-    let green = NSColor(srgbRed: 0.3, green: 0.8, blue: 0.45, alpha: 1)
     let orange = NSColor(srgbRed: 1.0, green: 0.62, blue: 0.18, alpha: 1)
     let mono = gray(1, 0.9)
     let m = claudeFixMetrics(c)
@@ -7854,7 +7874,7 @@ func drawClaudeFix(_ ctx: CGContext, size: CGSize, copiedCmd: String?, copy c: C
         // copy label, bottom-right
         let copied = (copiedCmd == cmd)
         let label = copied ? c.copied : c.copy
-        let accent = copied ? green : blue
+        let accent = copied ? COPIED_COLOR : blue
         let lblFont = ctFont(11, .medium)
         let lw = ceil(lineWidth(CTLineCreateWithAttributedString(ctAttr(label, lblFont, cg(accent)))))
         let icoW: CGFloat = 11, g: CGFloat = 5
@@ -8155,8 +8175,10 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
                 hits = drawClaudeFix(ctx, size: size, copiedCmd: copiedCmd, copy: copy)
             } else {
                 hits = advancedEnabled()
-                    ? drawAdvanced(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
-                    : drawPanel(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about, autoIntervals: autoIntervals)
+                    ? drawAdvanced(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about,
+                                   autoIntervals: autoIntervals, snapshotCopied: snapshotCopied)
+                    : drawPanel(ctx, size: size, claude: claude, codex: codex, interval: interval, updated: updated, about: about,
+                                autoIntervals: autoIntervals, snapshotCopied: snapshotCopied)
             }
             ctx.restoreGState()
             hits = hits.map { Hit(id: $0.id, rect: $0.rect.offsetBy(dx: 0, dy: offset), tooltip: $0.tooltip) }
@@ -8177,8 +8199,14 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             button.isHidden = button.frame.isEmpty; button.identifier = NSUserInterfaceItemIdentifier(hit.id)
             button.title = ""; button.isBordered = false; button.target = self; button.action = #selector(quotaButtonClicked(_:))
             let name = hit.id.hasSuffix("claude") ? "Claude Code" : "Codex"
-            let title = hit.id == "refresh" ? tr("Обновить сейчас", "Refresh now")
-                : (hit.id.hasPrefix("retryquota:") ? tr("Повторить", "Retry") : tr("Восстановить доступ", "Restore access")) + " · " + name
+            let isSnapshot: Bool = hit.id == "snapshot"
+            let title: String
+            if isSnapshot {
+                title = snapshotCopied ? tr("Скопировано", "Copied") : tr("Скопировать снимок панели", "Copy panel snapshot")
+            } else {
+                title = hit.id == "refresh" ? tr("Обновить сейчас", "Refresh now")
+                    : (hit.id.hasPrefix("retryquota:") ? tr("Повторить", "Retry") : tr("Восстановить доступ", "Restore access")) + " · " + name
+            }
             let pollInterval = hit.id.hasPrefix("iv") ? Double(hit.id.dropFirst(2)) : nil
             let accessibleTitle = hit.id.hasPrefix("syncsettings:") ? tr("Настройки GitHub", "GitHub settings") : pollInterval.map { pollAccessibleTitle($0) }
                 ?? (hit.id == "allowquota:claude" ? tr("Разрешить доступ к Связке ключей · Claude Code", "Allow Keychain access · Claude Code")
@@ -8186,7 +8214,8 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
                 )
             button.setAccessibilityLabel(accessibleTitle)
             button.setAccessibilityHelp(hit.tooltip ?? accessibleTitle)
-            var buttonTip: String? = hit.id == "refresh" ? accessibleTitle : accessibleTitle + "\n" + (hit.tooltip ?? "")
+            let oneLineTip: Bool = hit.id == "refresh" || isSnapshot
+            var buttonTip: String? = oneLineTip ? accessibleTitle : accessibleTitle + "\n" + (hit.tooltip ?? "")
             if let sec = pollInterval {
                 buttonTip = hit.tooltip
                 button.setAccessibilityValue((pollSelected(sec, manual: interval, autoIntervals: autoIntervals, views: displayAccountViews(claude, codex, includeHidden: true))
