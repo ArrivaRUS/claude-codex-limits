@@ -9,7 +9,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `a619f1f452bb0afc4401af1f8570a2dba532324b05d0688a90fbed8f5cffec1d`
 
 <!--EN-->
 **A camera with the “Copy panel snapshot” tooltip now appears to the left of the gear in the panel header, in Simple and Advanced view.** It copies the entire panel to the clipboard as an image, including content hidden by scrolling: cropped to the window boundary, with no shadow and transparency outside the rounded corners. No Screen Recording permission is needed. After clicking, the camera changes to a checkmark for a second and a half.
@@ -20,4 +20,4 @@ DMG SHA-256: `<SHA>`
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `<SHA>`
+DMG SHA-256: `a619f1f452bb0afc4401af1f8570a2dba532324b05d0688a90fbed8f5cffec1d`
