@@ -8042,6 +8042,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     // Main screen: the panel picture was just copied (transient tick)
     private(set) var snapshotCopied = false
     private var snapshotTimer: Timer?
+    var snapshotPasteboard: NSPasteboard = .general   // self-tests click the button with their own
     // "What's new" screen state
     var notes: [ReleaseNote] = []
     var notesLoading = false
@@ -8296,7 +8297,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     @objc private func quotaButtonClicked(_ sender: NSButton) {
         guard let id = sender.identifier?.rawValue else { return }
         if id == "refresh" { onRefresh?() }
-        else if id == "snapshot" { copyPanelSnapshot() }
+        else if id == "snapshot" { copyPanelSnapshot(to: snapshotPasteboard) }
         else if id.hasPrefix("syncsettings:") { showGitHubSettings() }
         else if id == "allowquota:claude" { onClaudePermission?(true) }
         else if id == "cancelquota:claude" { onClaudePermission?(false) }
@@ -8516,7 +8517,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
             if h.id == "refresh" && monitoringPaused() && !remoteRefreshAvailable(claude, codex) { return }
             switch h.id {
             case "refresh": onRefresh?()
-            case "snapshot": copyPanelSnapshot()
+            case "snapshot": copyPanelSnapshot(to: snapshotPasteboard)
             case "allowquota:claude": onClaudePermission?(true)
             case "cancelquota:claude": onClaudePermission?(false)
             case "quit": onQuit?()
@@ -8662,7 +8663,7 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
     }
 
     /// Put a picture of the whole main panel on the clipboard and raise `snapshotCopied` for a moment.
-    func copyPanelSnapshot(to pasteboard: NSPasteboard = .general) {
+    func copyPanelSnapshot(to pasteboard: NSPasteboard) {
         guard mode == .main else { return }
         let frame: RemoteAccountFrame = captureAccountFrame(claude, codex, now: Date())
         let image: CGImage? = renderPanelSnapshot(claude: claude, codex: codex, interval: interval, updated: updated,
@@ -8678,12 +8679,15 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
         guard copied else { NSSound.beep(); return }
         snapshotCopied = true
         needsDisplay = true
-        snapshotTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: false) { [weak self] (_: Timer) -> Void in
+        let timer = Timer(timeInterval: 1.6, repeats: false) { [weak self] (_: Timer) -> Void in
             self?.clearSnapshotCopied()
         }
+        // .common: holding another button or the scroller must not keep the tick up.
+        RunLoop.main.add(timer, forMode: .common)
+        snapshotTimer = timer
     }
 
-    private func clearSnapshotCopied() {
+    func clearSnapshotCopied() {
         snapshotTimer?.invalidate()
         snapshotTimer = nil
         guard snapshotCopied else { return }
@@ -8877,6 +8881,7 @@ final class PanelController {
         if let m = localMonitor { NSEvent.removeMonitor(m); localMonitor = nil }
         anchorWindow = nil
         view.mode = .main; view.scroll = 0   // forget any sub-screen: next open starts on the main screen
+        view.clearSnapshotCopied()           // a quick reopen must not show the old tick
     }
 }
 
