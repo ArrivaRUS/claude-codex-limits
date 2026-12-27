@@ -1205,3 +1205,535 @@ private func c4C416(_ root: String, _ expect: C4Expect) {
     expect(notDue.controller.state.tieMachine == C4_VPS && notDue.controller.state.tieNextAt == C4_NOW.timeIntervalSince1970 + 1,
            "C4-16 non-due failed GET cannot clear or consume remembered tie")
 }
+
+// One active credential in RAM. An expired token behind a local retryAt makes the
+// distinction between ensureAccess("sync") and ensureAccess("manual_refresh") observable.
+private final class K349Store {
+    var wall: Double = C4_NOW.timeIntervalSince1970
+    var monotonic: Double = 100
+    let active = GitHubAuthRef(generation: "10000000-0000-4000-8000-000000000001")
+    var manifest = GitHubAuthManifest(epoch: "20000000-0000-4000-8000-000000000001")
+    var items: [GitHubAuthRef: GitHubCredentialV2] = [:]
+    var readFault: GitHubAuthRead?
+    var loseNextReply = false
+    var failNextLoad = false
+    let nextAccess: String = "fixture-next"
+    var onPost: (() -> Void)?
+    var onRead: (() -> Void)?
+    var posts = 0
+    var identities = 0
+
+    init() {
+        manifest.active = active
+        manifest.userID = "1001"
+        manifest.login = "fixture"
+        items[active] = GitHubCredentialV2(epoch: manifest.epoch, generation: active.generation,
+            accessToken: "fixture-access", refreshToken: "fixture-refresh", obtainedAt: wall - 3600,
+            accessExpiresAt: wall + 7200, refreshExpiresAt: wall + 86400)
+    }
+
+    func pause() {
+        // Remains expired even after the two-hour wall-clock rollback in K349-49.
+        items[active]?.obtainedAt = wall - 28800
+        items[active]?.accessExpiresAt = wall - 14400
+        manifest.retryAt = wall + 3600
+        manifest.failureReason = "network_unavailable"
+    }
+
+    func owner() -> GitHubAuthOwner {
+        let deps = GitHubAuthDependencies(clock: { () -> Double in self.wall },
+            loadManifest: { () throws -> GitHubAuthManifest? in
+                if self.failNextLoad {
+                    self.failNextLoad = false
+                    throw CocoaError(.fileReadUnknown)
+                }
+                return self.manifest
+            },
+            saveManifest: { (value: GitHubAuthManifest) -> Void in self.manifest = value },
+            readStore: { (ref: GitHubAuthRef) -> GitHubAuthRead in
+                self.onRead?()
+                if let fault = self.readFault { return fault }
+                guard let item = self.items[ref] else { return .missing }
+                return .ready(item)
+            }, stageStore: { (ref: GitHubAuthRef, item: GitHubCredentialV2) -> GitHubAuthStoreStatus in
+                self.items[ref] = item
+                return .success
+            }, deleteStore: { (ref: GitHubAuthRef) -> GitHubAuthStoreStatus in
+                self.items.removeValue(forKey: ref)
+                return .success
+            }, transport: { (_: [String: String]) -> GitHubAuthHTTP in
+                self.posts += 1
+                self.onPost?()
+                if self.loseNextReply {
+                    self.loseNextReply = false
+                    return GitHubAuthHTTP(status: 0, json: nil)
+                }
+                let nextRefresh: String = "fixture-next-refresh"
+                return GitHubAuthHTTP(status: 200, json: ["access_token": self.nextAccess,
+                    "refresh_token": nextRefresh, "expires_in": 7200])
+            }, identity: { (access: String) -> GitHubAuthIdentity in
+                self.identities += 1
+                if access == "fixture-account-B" { return .ready(userID: "1002", login: "fixture-B") }
+                return .ready(userID: "1001", login: "fixture")
+            },
+            withLock: { (operation: () throws -> Void) throws -> Void in try operation() },
+            checkpoint: { (_: String, _: String, _: String) -> Void in },
+            jitter: { () -> Double in 0 }, legacy: { () -> GitHubAuthRead in .signedOut },
+            settled: { (_: GitHubAuthRef) -> Bool in true },
+            monotonicClock: { () -> Double in self.monotonic },
+            cleanupPreflight: { (_: GitHubAuthRef) -> GitHubAuthStoreStatus in .success })
+        return GitHubAuthOwner(dependencies: deps, clientID: "fixture-client")
+    }
+}
+
+// Record the actual scheduling boundary. Advance relative time independently
+// of the owner's wall clock, including when a delivered task schedules another.
+private final class K349RetryScheduler {
+    private struct Entry {
+        let due: TimeInterval
+        let work: DispatchWorkItem
+    }
+    private var now: TimeInterval = 0
+    private var pending: [Entry] = []
+    private(set) var delays: [TimeInterval] = []
+    var lastWork: DispatchWorkItem? { pending.last?.work }
+
+    func schedule(_ delay: TimeInterval, _ work: DispatchWorkItem) {
+        delays.append(delay)
+        pending.append(Entry(due: now + delay, work: work))
+    }
+
+    func advance(to target: TimeInterval, on queue: DispatchQueue) {
+        queue.sync { () -> Void in
+            self.now = target
+            let due: [Entry] = self.pending.filter { (entry: Entry) -> Bool in entry.due <= target }
+            self.pending.removeAll { (entry: Entry) -> Bool in entry.due <= target }
+            for entry in due where !entry.work.isCancelled { entry.work.perform() }
+        }
+    }
+}
+
+private final class K349SyncFixture {
+    let store = K349Store()
+    let scheduler = K349RetryScheduler()
+    let owner: GitHubAuthOwner
+    let prefs = MemorySelfTestDefaults()
+    let http = SelfTestHTTP { (call: SelfTestHTTP.Call) -> SyncHTTPResult in
+        guard call.url == C4_API + "/gists/" + C4_GIST else { return c4Reply(404) }
+        switch call.method {
+        case "GET": return c4Reply(200, c4Gist())
+        case "PATCH": return c4Reply(200, [:])
+        default: return c4Reply(405)
+        }
+    }
+    let sync: GitHubSync
+    var methods: [String] { http.calls.map { (call: SelfTestHTTP.Call) -> String in call.method } }
+
+    init(_ root: String, phase: SyncPhase = .on) {
+        let store = self.store
+        owner = store.owner()
+        c4Prefs(prefs)
+        if phase == .off { prefs.removeObject(forKey: "syncLogin") }
+        if phase == .revoked { prefs.set(true, forKey: "syncRevoked") }
+        let path = root + "/" + UUID().uuidString
+        sync = GitHubSync(transport: http.transport, keychain: OfflineSyncKeychain(), defaults: prefs,
+            remotePath: path, machineId: C4_MACHINE, revokeRecheckDelay: 0, authOwner: owner,
+            clock: { () -> Date in Date(timeIntervalSince1970: store.wall) },
+            publisherSnapshot: { () -> C4PublisherSnapshot in
+                C4PublisherSnapshot(days: [:], accountByDay: [:], localId: nil,
+                    codex: LimitData(present: false), poll: AutoPollState())
+            }, pollLogPath: path + ".jsonl")
+        sync.authRetryScheduler = scheduler.schedule
+    }
+
+    @discardableResult func press(reader: RemoteManualRefreshController? = nil) -> SyncUIState {
+        sync.refreshNow(reader: reader)
+        return sync.selfTestRefreshSnapshot.ui
+    }
+
+    func arm() -> DispatchWorkItem? {
+        store.pause()
+        sync.loadSynchronously()
+        return scheduler.lastWork
+    }
+}
+
+private func k349ButtonPasses(_ root: String, _ check: C4Expect) {
+    let h = K349SyncFixture(root)
+    let original = h.http.handler
+    var reentered = false
+    h.http.handler = { (call: SelfTestHTTP.Call) -> SyncHTTPResult in
+        if !reentered {
+            reentered = true
+            h.store.monotonic += 8
+            h.sync.refreshNow()
+        }
+        return original(call)
+    }
+    let finished: SyncUIState = h.press()
+    // A reentrant call, if incorrectly admitted from GET, is queued behind the first.
+    _ = h.sync.selfTestRefreshSnapshot
+    h.http.handler = original
+    let uploaded: Bool = finished.lastUploadAt == C4_NOW
+    let onePass: Bool = h.methods == ["GET", "PATCH"]
+    check(uploaded && onePass, "K349-20 on: one complete private gist GET and PATCH")
+    check(reentered && onePass, "K349-21 another click eight seconds into GET adds no pass")
+
+    let short = K349SyncFixture(root)
+    short.sync.onRead = { (_: SyncRemoteCache, _: Date) -> Void in short.store.monotonic = 102 }
+    short.press()
+    short.sync.onRead = nil
+    short.store.wall += 120
+    short.store.monotonic = 104.999
+    short.press()
+    let early: Bool = short.methods == ["GET", "PATCH"]
+    check(early, "K349-22 wall time jumps forward but a click at 4.999 monotonic seconds is blocked")
+    short.store.monotonic = 105
+    short.prefs.removeObject(forKey: "syncMetaHash")
+    short.press()
+    let boundary: Bool = short.methods == ["GET", "PATCH", "GET", "PATCH"]
+    check(boundary, "K349-23 second full pass at five seconds from start, including time spent in GET")
+
+    for phase: SyncPhase in [.off, .revoked] {
+        let inactive = K349SyncFixture(root, phase: phase)
+        var notifications = 0
+        let reader = RemoteManualRefreshController(clock: { () -> Date in C4_NOW },
+            read: { (_: @escaping (Bool) -> Void) -> Void in },
+            onChange: { () -> Void in notifications += 1 })
+        let ui: SyncUIState = inactive.press(reader: reader)
+        let unchanged: Bool = ui.phase == phase
+        let noAuthRequests: Bool = inactive.store.posts == 0 && inactive.store.identities == 0
+        let quiet: Bool = inactive.http.calls.isEmpty && noAuthRequests
+        let untouched: Bool = notifications == 0
+        check(unchanged && quiet && untouched, "K349-24 inactive phase \(phase): no request or card notification")
+    }
+
+    let limited = K349SyncFixture(root)
+    let normal = limited.http.handler
+    limited.http.handler = { (_: SelfTestHTTP.Call) -> SyncHTTPResult in
+        c4Reply(429, headers: ["Retry-After": "60"])
+    }
+    limited.press()
+    limited.http.handler = normal
+    limited.store.items[limited.store.active]?.accessExpiresAt = limited.store.wall
+    limited.store.monotonic += 6
+    limited.store.wall += 59
+    limited.press()
+    let noAuthRequests: Bool = limited.store.posts == 0 && limited.store.identities == 0
+    let blocked: Bool = limited.methods == ["GET"] && noAuthRequests
+    limited.store.wall += 1
+    limited.store.monotonic += 5
+    limited.press()
+    let fullPass: Bool = limited.methods == ["GET", "GET", "PATCH"]
+    let resumed: Bool = limited.store.posts == 1 && fullPass
+    check(blocked && resumed, "K349-25 server gate blocks the button before 60s and admits it at expiry")
+}
+
+private func k349AuthFeedback(_ root: String, _ check: C4Expect) {
+    let copy = "Подключаемся к GitHub…"
+    let h = K349SyncFixture(root)
+    let pending = h.arm()
+    let previous: String? = h.prefs.string(forKey: "syncLastError")
+    var queued: SyncUIState?
+    var waiting: SyncUIState?
+    var savedDuring: String?
+    var separateReads = 0
+    let reader = RemoteManualRefreshController(clock: { () -> Date in C4_NOW },
+        read: { (_: @escaping (Bool) -> Void) -> Void in separateReads += 1 },
+        onChange: { () -> Void in if queued == nil { queued = h.sync.ui } })
+    h.store.onPost = { () -> Void in
+        waiting = h.sync.ui
+        savedDuring = h.prefs.string(forKey: "syncLastError")
+    }
+    let done: SyncUIState = h.press(reader: reader)
+    h.store.onPost = nil
+    let visibleBeforeWork: Bool = queued?.authReason == "renewing"
+    let visibleDuringAuth: Bool = waiting?.authReason == "renewing"
+    let warning: String? = waiting.flatMap { (state: SyncUIState) -> String? in syncWarning(state, now: C4_NOW) }
+    let lines: Bool = warning == copy && waiting?.settingsErrorText == copy
+    check(visibleBeforeWork && visibleDuringAuth && lines, "K349-26 queued and awaiting OAuth: renewing on main and in Settings")
+    let hadError: Bool = previous != nil && previous != copy
+    let errorPreserved: Bool = savedDuring == previous
+    let completed: Bool = h.store.posts == 1 && h.methods == ["GET", "PATCH"]
+    let cleared: Bool = done.authReason == nil && done.settingsErrorText == nil
+    let stored: String? = h.prefs.string(forKey: "syncLastError")
+    let completedOnce: Bool = completed && separateReads == 0
+    let noProgress: Bool = hadError && errorPreserved && stored == nil
+    check(noProgress && completedOnce && cleared,
+          "K349-27 local retry bypassed once: progress never replaces the stored error, then success clears it")
+    let expected: String = "Bearer " + h.store.nextAccess
+    let calls: [SelfTestHTTP.Call] = h.http.calls
+    let getMatches: Bool = calls.first?.method == "GET" && calls.first?.headers["Authorization"] == expected
+    let patchMatches: Bool = calls.last?.method == "PATCH" && calls.last?.headers["Authorization"] == expected
+    let rotated: Bool = h.store.posts == 1 && calls.count == 2
+    check(rotated && getMatches && patchMatches, "K349-55 rotated authorization matches: GET=\(getMatches) PATCH=\(patchMatches)")
+    let cancelled: Bool = pending?.isCancelled == true
+    check(cancelled && h.sync.selfTestRefreshSnapshot.retry == nil, "K349-28 ready access cancels the actual outstanding work")
+
+    let healthy = K349SyncFixture(root)
+    healthy.sync.loadSynchronously()
+    var during: SyncUIState?
+    let healthyReader = RemoteManualRefreshController(clock: { () -> Date in C4_NOW },
+        read: { (_: @escaping (Bool) -> Void) -> Void in },
+        onChange: { () -> Void in if during == nil { during = healthy.sync.ui } })
+    var checkingAccess: SyncUIState?
+    healthy.store.onRead = { () -> Void in
+        if checkingAccess == nil { checkingAccess = healthy.sync.ui }
+    }
+    healthy.press(reader: healthyReader)
+    healthy.store.onRead = nil
+    let noWarning: Bool = during.flatMap { (state: SyncUIState) -> String? in syncWarning(state, now: C4_NOW) } == nil
+    let healthyState: Bool = during?.authState == "healthy" && during?.authReason == nil
+    let noProgressInStore: Bool = checkingAccess != nil && checkingAccess?.authReason != "renewing"
+    let quiet: Bool = healthyState && noWarning && noProgressInStore && during?.settingsErrorText == nil
+    check(quiet && healthy.methods == ["GET", "PATCH"], "K349-29 healthy click has no connecting line")
+}
+
+private func k349RetryWork(_ root: String, _ check: C4Expect) {
+    let h = K349SyncFixture(root)
+    h.store.pause()
+    h.store.manifest.retryAt = nil
+    h.store.manifest.failureReason = nil
+    h.store.loseNextReply = true
+    h.sync.loadSynchronously()
+    let first = h.scheduler.lastWork
+    let initial = h.sync.selfTestRefreshSnapshot.ui
+    let temporary: Bool = initial.phase == .on && initial.authReason == "response_unknown"
+    let firstRefusal: Bool = h.store.posts == 1 && h.http.calls.isEmpty
+    let firstDelay: Bool = h.scheduler.delays == [10.5] && first?.isCancelled == false
+    let ownerDeadline: Bool = h.owner.snapshot().retryAt == h.store.wall + 10
+    check(temporary && firstRefusal && firstDelay && ownerDeadline, "K349-30 first lost OAuth reply schedules exactly one retry after 10.5s")
+    h.sync.loadSynchronously()
+    let retained: Bool = h.scheduler.lastWork === first && first?.isCancelled == false
+    let scheduledOnce: Bool = h.scheduler.delays == [10.5]
+    check(retained && scheduledOnce, "K349-31 observing the same retryAt does not re-submit the task")
+    h.store.manifest.retryAt = h.store.wall + 20
+    h.sync.loadSynchronously()
+    let replacement = h.scheduler.lastWork
+    let changed: Bool = replacement !== first && replacement?.isCancelled == false
+    let rescheduled: Bool = h.scheduler.delays == [10.5, 20.5]
+    check(changed && rescheduled && first?.isCancelled == true, "K349-32 new deadline cancels and replaces the scheduled task")
+    let queue: DispatchQueue = h.sync.selfTestRefreshQueue
+    h.scheduler.advance(to: 10.5, on: queue)
+    h.scheduler.advance(to: 20.25, on: queue)
+    let quiet: Bool = h.store.posts == 1 && h.http.calls.isEmpty
+    h.scheduler.advance(to: 20.5, on: queue)
+    let recovered: Bool = h.store.posts == 2 && h.methods == ["GET", "PATCH"]
+    let settled: Bool = h.scheduler.lastWork == nil && h.sync.selfTestRefreshSnapshot.retry == nil
+    check(quiet && recovered && settled, "K349-33 only delivery of the scheduled replacement starts the recovery pass")
+
+    let logout = K349SyncFixture(root)
+    let beforeLogout = logout.arm()
+    logout.sync.logout()
+    let signedOut = logout.sync.selfTestRefreshSnapshot
+    let off: Bool = signedOut.ui.phase == .off && signedOut.retry == nil
+    check(off && beforeLogout?.isCancelled == true, "K349-34 logout cancels the queued retry")
+
+    let login = K349SyncFixture(root)
+    let beforeLogin = login.arm()
+    var awaiting = false
+    var cancelledAtLogin = false
+    var admissions = 0
+    let reader = RemoteManualRefreshController(clock: { () -> Date in C4_NOW },
+        read: { (_: @escaping (Bool) -> Void) -> Void in },
+        onChange: { () -> Void in admissions += 1 })
+    login.http.handler = { (call: SelfTestHTTP.Call) -> SyncHTTPResult in
+        if call.url == "https://github.com/login/device/code" {
+            awaiting = login.sync.ui.phase == .awaitingCode
+            cancelledAtLogin = beforeLogin?.isCancelled == true
+            login.sync.refreshNow(reader: reader)
+        }
+        return c4Reply(400)
+    }
+    login.sync.startLogin()
+    _ = login.sync.selfTestRefreshSnapshot
+    _ = login.sync.selfTestRefreshSnapshot // includes any work submitted inside device-code transport
+    login.http.handler = { (_: SelfTestHTTP.Call) -> SyncHTTPResult in c4Reply(400) }
+    let onlyLogin: Bool = login.methods == ["POST"] && login.store.posts == 0
+    check(awaiting && admissions == 0 && onlyLogin, "K349-35 awaitingCode click admits no pass or additional request")
+    let noRetry: Bool = login.sync.selfTestRefreshSnapshot.retry == nil
+    check(cancelledAtLogin && noRetry, "K349-36 old retry cancelled before the new device-code request")
+
+    let terminal = K349SyncFixture(root)
+    let beforeTerminal = terminal.arm()
+    terminal.store.readFault = .missing
+    terminal.sync.loadSynchronously()
+    let revoked = terminal.sync.selfTestRefreshSnapshot
+    let action: Bool = revoked.ui.phase == .revoked && revoked.retry == nil
+    check(action && beforeTerminal?.isCancelled == true, "K349-37 actionRequired cancels the outstanding retry")
+
+    let locked = K349SyncFixture(root)
+    let beforeLocked = locked.arm()
+    locked.store.readFault = .timeout
+    locked.sync.loadSynchronously()
+    let paused = locked.sync.selfTestRefreshSnapshot
+    let storePaused: Bool = locked.sync.keychainRetryDelay != nil && paused.retry == nil
+    check(storePaused && beforeLocked?.isCancelled == true, "K349-38 Keychain cooldown takes over and cancels the auth timer")
+}
+
+private func k349EpochChange(_ root: String, _ check: C4Expect) {
+    let h = K349SyncFixture(root)
+    h.sync.loadSynchronously()
+    let before: String? = h.owner.snapshot().epoch
+    var switched = false
+    let reader = RemoteManualRefreshController(clock: { () -> Date in C4_NOW },
+        read: { (_: @escaping (Bool) -> Void) -> Void in },
+        onChange: { () -> Void in
+            guard !switched else { return }
+            guard let epoch = h.owner.beginLogin() else { return }
+            let newAccess: String = "fixture-account-B"
+            let response: [String: Any] = ["access_token": newAccess, "expires_in": 7200]
+            guard case .ready = h.owner.completeLogin(response: response, epoch: epoch) else { return }
+            switched = before != nil && before != h.owner.snapshot().epoch
+        })
+    h.press(reader: reader)
+    let quiet: Bool = h.http.calls.isEmpty && h.store.posts == 0
+    check(switched && quiet, "K349-39 queued click cannot send for a replacement login")
+}
+
+private func k349ShortRetryDelays(_ root: String, _ check: C4Expect) {
+    let h = K349SyncFixture(root)
+    h.store.pause()
+    let deadline: Double = h.store.wall + 0.25
+    h.store.manifest.retryAt = deadline
+    h.store.manifest.serverRetryAt = deadline
+    h.sync.loadSynchronously()
+    let queue: DispatchQueue = h.sync.selfTestRefreshQueue
+    h.scheduler.advance(to: 0.75, on: queue)
+    let first: Bool = h.scheduler.delays == [1]
+    let quiet: Bool = h.store.posts == 0 && h.http.calls.isEmpty
+    check(first && quiet, "K349-53 a near retryAt plus 0.5s is floored at one second")
+
+    // Wall time is frozen. The first relative timer fires, but the issuer's
+    // deadline still blocks POST. Only the second timer may try ten seconds later.
+    h.scheduler.advance(to: 1, on: queue)
+    let again: Bool = h.scheduler.delays == [1, 10]
+    h.store.wall = deadline
+    h.scheduler.advance(to: 10.75, on: queue)
+    let before: Bool = h.store.posts == 0 && h.http.calls.isEmpty
+    h.scheduler.advance(to: 11, on: queue)
+    let completed: Bool = h.store.posts == 1 && h.methods == ["GET", "PATCH"]
+    check(again && before && completed, "K349-54 retry blocked before POST re-arms with a ten-second floor")
+}
+
+private func k349UnrelatedTemporary(_ root: String, _ check: C4Expect) {
+    let h = K349SyncFixture(root)
+    let original = h.arm()
+    h.store.failNextLoad = true
+    h.sync.loadSynchronously()
+    let ui: SyncUIState = h.sync.selfTestRefreshSnapshot.ui
+    let noDeadline: Bool = h.owner.snapshot().retryAt == nil
+    let noStorePause: Bool = h.sync.keychainRetryDelay == nil
+    let temporary: Bool = ui.authReason == "storage_unavailable" && noDeadline && noStorePause
+    let kept: Bool = original?.isCancelled == false && h.scheduler.lastWork === original
+    h.scheduler.advance(to: 600, on: h.sync.selfTestRefreshQueue)
+    let once: Bool = h.scheduler.delays == [600] && h.store.posts == 1
+    let synchronized: Bool = h.methods == ["GET", "PATCH"]
+    check(temporary && kept && once && synchronized, "K349-59 unrelated temporary failure without retryAt preserves the scheduled recovery")
+}
+
+// Observe the controller on its production executor. Only its own onChange
+// marks completion; notifications from earlier fixtures cannot satisfy the wait.
+private final class K349CardFeedback {
+    private var reading = false
+    private var finished = false
+    private var separateReads = 0
+    lazy var reader: RemoteManualRefreshController = RemoteManualRefreshController(clock: { () -> Date in C4_NOW },
+        read: { [weak self] (_: @escaping (Bool) -> Void) -> Void in self?.separateReads += 1 },
+        onChange: { [weak self] () -> Void in self?.observe() })
+
+    private func observe() {
+        switch reader.phase(now: C4_NOW) {
+        case .reading: reading = true
+        case .checked, .failed: finished = true
+        default: break
+        }
+    }
+
+    func received(checked: Bool) -> Bool {
+        let deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 2
+        while !finished {
+            let remaining: TimeInterval = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { break }
+            let end = Date(timeIntervalSinceNow: min(0.01, remaining))
+            _ = RunLoop.main.run(mode: .default, before: end)
+        }
+        guard reading, finished, separateReads == 0 else { return false }
+        switch reader.phase(now: C4_NOW) {
+        case .checked(let at): return checked && at == C4_NOW
+        case .failed: return !checked
+        default: return false
+        }
+    }
+}
+
+typealias K349CoordinatedRefresh = (GitHubSync, Bool, RemoteManualRefreshController) -> Bool
+
+private func k349CardResults(_ root: String, coordinated: K349CoordinatedRefresh, check: C4Expect) {
+    let cases: [(id: String, failure: String?)] = [("K349-56", nil), ("K349-57", "GET"), ("K349-58", "PATCH")]
+    for scenario in cases {
+        // A PATCH 404 clears the validating session. Check its read result both
+        // when finish handles the write and when the coordinator already tried it.
+        let routes: [(viaCodex: Bool, priorWrite: Bool)] = scenario.failure == "PATCH"
+            ? [(false, false), (true, false), (true, true)] : [(false, false), (true, false)]
+        for route in routes {
+            let h = K349SyncFixture(root)
+            let feedback = K349CardFeedback()
+            let normal = h.http.handler
+            h.http.handler = { (call: SelfTestHTTP.Call) -> SyncHTTPResult in
+                if call.method == scenario.failure { return c4Reply(call.method == "PATCH" ? 404 : 422) }
+                return normal(call)
+            }
+            let started: Bool
+            if route.viaCodex { started = coordinated(h.sync, route.priorWrite, feedback.reader) }
+            else { h.sync.refreshNow(reader: feedback.reader); started = true }
+            let readOK: Bool = scenario.failure != "GET"
+            let expected: [String] = readOK ? ["GET", "PATCH"] : ["GET"]
+            let ui: SyncUIState = h.sync.selfTestRefreshSnapshot.ui
+            let wrote: Bool = ui.lastUploadAt == C4_NOW
+            let expectedWrite: Bool = scenario.failure == nil
+            let transportOK: Bool = h.methods == expected && wrote == expectedWrite
+            let delivered: Bool = feedback.received(checked: readOK)
+            let routeName: String = "coordinated=\(route.viaCodex) priorWrite=\(route.priorWrite)"
+            check(started && transportOK && delivered, scenario.id + " same card receives the gist read result, " + routeName)
+        }
+    }
+}
+
+func k349SyncTests(root: String, coordinated: K349CoordinatedRefresh, check: (Bool, String) -> Void) {
+    k349ButtonPasses(root, check)
+    k349AuthFeedback(root, check)
+    k349RetryWork(root, check)
+    k349EpochChange(root, check)
+    k349ShortRetryDelays(root, check)
+    k349UnrelatedTemporary(root, check)
+    k349CardResults(root, coordinated: coordinated, check: check)
+    for writerRan in [false, true] {
+        let h = K349SyncFixture(root)
+        let feedback = K349CardFeedback()
+        let reserved: Bool = coordinated(h.sync, writerRan, feedback.reader)
+        let finished: SyncUIState = h.sync.selfTestRefreshSnapshot.ui
+        let published: Bool = finished.lastUploadAt == C4_NOW
+        let onePass: Bool = h.methods == ["GET", "PATCH"]
+        let completed: Bool = feedback.received(checked: true)
+        check(reserved && published && onePass && completed, "K349-48 coordinated pass publishes once and completes its card, prior write=\(writerRan)")
+    }
+
+    // Keep the server deadline active when the relative timer fires after a
+    // rollback. This retry must re-arm without reaching the issuer or the gist.
+    let h = K349SyncFixture(root)
+    let first = h.arm()
+    h.store.manifest.serverRetryAt = h.store.manifest.retryAt
+    h.store.wall -= 7200
+    let queue: DispatchQueue = h.sync.selfTestRefreshQueue
+    h.scheduler.advance(to: 599.75, on: queue)
+    let capped: Bool = h.scheduler.delays == [600]
+    h.scheduler.advance(to: 600, on: queue)
+    let next = h.scheduler.lastWork
+    let rearmed: Bool = next?.isCancelled == false && next !== first
+    let bounded: Bool = capped && h.scheduler.delays == [600, 600]
+    let quiet: Bool = h.store.posts == 0 && h.http.calls.isEmpty
+    check(bounded && rearmed && quiet, "K349-49 retry before the server deadline re-arms at the 600s cap after rollback")
+    h.sync.logout()
+    _ = h.sync.selfTestRefreshSnapshot
+}

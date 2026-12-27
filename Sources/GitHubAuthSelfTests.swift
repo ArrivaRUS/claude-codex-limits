@@ -12,7 +12,7 @@ import Darwin
 // A thrown checkpoint models a stopped owner; it is NOT an OS-fsync/process test.
 private enum GHFixtureError: Error { case stopped, unavailable, busy }
 private enum GHResponseFault {
-    case notSent, lost, status(Int, [String: String]), partial(String)
+    case notSent, noReply, lost, status(Int, [String: String]), partial(String)
 }
 private struct GHIssuance {
     var access: String
@@ -43,6 +43,7 @@ private final class GHAuthFixture {
     var accessTTL: Double = 8 * 3600
     var refreshTTL: Double = 180 * 86400
     var responseFaults: [GHResponseFault] = []
+    var nextTransportDelay: Double = 0
     var identityFault: GitHubAuthIdentity?
     var readForRef: ((GitHubAuthRef) -> GitHubAuthRead?)?
     var readOverride: GitHubAuthRead?
@@ -97,6 +98,10 @@ private final class GHAuthFixture {
         issuances[issuances.count - 1] = next; return next
     }
     func transport(_ fields: [String: String]) -> GitHubAuthHTTP {
+        defer {
+            now += nextTransportDelay
+            nextTransportDelay = 0
+        }
         precondition(fields["grant_type"] == "refresh_token" && fields["client_id"] == "fixture-client",
                      "unexpected synthetic OAuth request")
         precondition(fields["client_secret"] == nil && fields["Authorization"] == nil,
@@ -105,6 +110,8 @@ private final class GHAuthFixture {
         let fault = responseFaults.isEmpty ? nil : responseFaults.removeFirst()
         if case .notSent? = fault { record("not_sent"); return GitHubAuthHTTP(status: 0, json: nil, knownNotSent: true) }
         record("refresh_request")
+        // No reply, with the grant still usable at the issuer. .lost models consumption.
+        if case .noReply? = fault { return GitHubAuthHTTP(status: 0, json: nil) }
         if case .status(let status, let headers)? = fault { return GitHubAuthHTTP(status: status, json: [:], headers: headers) }
         guard let fresh = consume(fields["refresh_token"] ?? "") else {
             return GitHubAuthHTTP(status: 400, json: ["error": "bad_refresh_token"])
@@ -658,7 +665,7 @@ func runGitHubAuthSelfTests() {
         _ = owner.ensureAccess(reason: "maintenance")
         check(isAction(f.owner().ensureAccess(reason: "restart")), "lost response honest action")
         for _ in 0..<3 { f.now += 600; check(isAction(f.owner().ensureAccess(reason: "maintenance")), "lost no endless retries") }
-        check(f.counts["refresh_request", default: 0] == 2, "one persisted unknown retry")
+        check(f.counts["refresh_request", default: 0] == 2, "issuer rejects consumed grant on first recovery")
         check(f.counts["device_flow", default: 0] == 1, "no automatic device flow")
     }
     do {
@@ -679,8 +686,12 @@ func runGitHubAuthSelfTests() {
         f.now += 600; f.checkpointAction["after_request_started"] = { throw GHFixtureError.stopped }
         _ = f.owner().ensureAccess(reason: "restart")
         check(f.manifest?.transition?.recoveryAttempts == 1, "unknown budget durable before attempt")
-        check(isAction(f.owner().ensureAccess(reason: "restart")), "unknown budget survives second restart")
-        check(f.counts["refresh_request", default: 0] == 1, "budget blocks another issuer request")
+        let restarted: GitHubAuthOwner = f.owner()
+        check(isAction(restarted.ensureAccess(reason: "restart")), "issuer rejects consumed grant after restart")
+        let twoPosts: Bool = f.counts["refresh_request", default: 0] == 2
+        let twoReservations: Bool = f.manifest?.transition?.recoveryAttempts == 2
+        let lost: Bool = restarted.snapshot().reason == "lost_result"
+        check(twoPosts && twoReservations && lost, "restart preserves the interrupted reservation and spends one more")
     }
     do {
         let f = GHAuthFixture(); let owner = f.owner(); check(isReady(f.login(owner)), "identity initial login"); f.due()
@@ -797,14 +808,17 @@ func runGitHubAuthSelfTests() {
     }
     for status in [429, 503] {
         let f = GHAuthFixture(); let owner = f.owner(); check(isReady(f.login(owner)), "budget refusal initial login"); f.due()
-        f.responseFaults = [.lost, .status(status, ["Retry-After": "60"])]
+        f.responseFaults = [.lost]
         check(isTemporary(owner.ensureAccess(reason: "maintenance")), "budget refusal unknown first")
-        f.now += 600
-        check(isTemporary(f.owner().ensureAccess(reason: "restart")), "budget refusal second temporary")
-        check(f.manifest?.transition?.recoveryAttempts == 1, "refusal persisted consumed budget")
+        for attempt in 1...5 {
+            f.now += 600
+            f.responseFaults.append(.status(status, ["Retry-After": "60"]))
+            check(isTemporary(f.owner().ensureAccess(reason: "restart")), "delivered refusal stays temporary")
+            check(f.manifest?.transition?.recoveryAttempts == attempt, "delivered refusal spends one durable reservation")
+        }
         f.now += 600
         check(isAction(f.owner().ensureAccess(reason: "restart")), "refusal cannot reopen budget")
-        check(f.counts["refresh_request", default: 0] == 2, "refusal bounded issuer attempts")
+        check(f.counts["refresh_request", default: 0] == 6, "initial POST and five delivered refusals exhaust budget")
     }
     do {
         let f = GHAuthFixture(); f.accessTTL = 1200
@@ -982,13 +996,13 @@ func runGitHubAuthSelfTests() {
     do {
         let f = GHAuthFixture(); f.jitter = 30
         let owner = f.owner(); check(isReady(f.login(owner)), "positive jitter initial login"); f.due()
-        for attempt in 1...4 {
+        for attempt in 1...6 {
             f.responseFaults.append(.notSent)
             let start = f.now
             check(isTemporary(f.owner().ensureAccess(reason: "maintenance")), "jitter known offline temporary")
             if let retryAt = f.manifest?.retryAt {
                 check(retryAt > start && retryAt - start <= 600, "positive jitter automatic retry bounded by ten minutes")
-                if attempt >= 3 { check(retryAt - start == 600, "maximum tier includes jitter within 600 cap") }
+                if attempt >= 5 { check(retryAt - start == 600, "maximum tier includes jitter within 600 cap") }
             } else { check(false, "jitter retry deadline absent") }
             f.now += 600
         }
@@ -1181,8 +1195,11 @@ func runGitHubAuthSelfTests() {
             check(isTemporary(f.owner().ensureAccess(reason: "restart")), "successor lost response temporary")
             for _ in 0..<4 { f.now += 600; _ = f.owner().ensureAccess(reason: "restart") }
             let restarted = f.owner()
-            check(isAction(restarted.ensureAccess(reason: "maintenance")), "successor unknown budget becomes terminal")
-            check(f.counts["refresh_request", default: 0] <= 2 && f.counts["refresh_consumed", default: 0] == 1, "successor durable unknown budget never resets on restart")
+            check(isAction(restarted.ensureAccess(reason: "maintenance")), "rejected successor recovery stays terminal")
+            let exactPosts: Bool = f.counts["refresh_request", default: 0] == 2
+            let consumedOnce: Bool = f.counts["refresh_consumed", default: 0] == 1
+            let lost: Bool = restarted.snapshot().reason == "lost_result"
+            check(exactPosts && consumedOnce && lost, "restart never retries a definitively rejected successor")
             check(f.counts["device_flow", default: 0] == 1, "unknown successor never opens device flow")
         } else { check(false, "successor administrative fixture lacked epoch") }
     }
@@ -1432,8 +1449,416 @@ func runGitHubAuthSelfTests() {
     }
 #endif
     runGitHubKeychain341OwnerSelfTests(check: { condition, label in check(condition, label) })
+    runGitHub349OwnerSelfTests { (condition: Bool, label: String) -> Void in check(condition, label) }
     print("AUTH SELFTEST: \(checks) checks, \(failed) failures (synthetic dependencies only)")
     if failed > 0 { exit(1) }
+}
+
+private func runGitHub349OwnerSelfTests(check: (Bool, String) -> Void) {
+    func posts(_ f: GHAuthFixture) -> Int { f.counts["refresh_request", default: 0] }
+    func deferred(_ result: GitHubAuthResult) -> Bool {
+        if case .temporary = result { return true }
+        return false
+    }
+    func temporary(_ result: GitHubAuthResult, _ reason: String) -> Bool {
+        guard case .temporary(let actual) = result else { return false }
+        return actual == reason
+    }
+    func lostResult(_ result: GitHubAuthResult) -> Bool {
+        guard case .actionRequired(let reason) = result else { return false }
+        return reason == "lost_result"
+    }
+    func dueOwner(_ f: GHAuthFixture) -> GitHubAuthOwner? {
+        let owner: GitHubAuthOwner = f.owner()
+        guard case .ready = f.login(owner) else { return nil }
+        f.due()
+        return owner
+    }
+    func firstFailure(_ f: GHAuthFixture, _ fault: GHResponseFault, _ reason: String) -> GitHubAuthOwner? {
+        guard let owner = dueOwner(f) else { return nil }
+        f.responseFaults.append(fault)
+        let result: GitHubAuthResult = owner.ensureAccess(reason: "sync")
+        guard temporary(result, reason), let deadline = f.manifest?.retryAt, deadline > f.now else { return nil }
+        return owner
+    }
+    func manualRecovery(rejectCandidate: Bool) -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = firstFailure(f, .noReply, "response_unknown") else { return false }
+        let before: Int = posts(f)
+        if rejectCandidate { f.identityFault = .unauthorized }
+        let result: GitHubAuthResult = owner.ensureAccess(reason: "manual_refresh")
+        // Even a fresh candidate needing renewal must wait for another operation.
+        let expected: Bool = rejectCandidate ? deferred(result) : f.protectedRead(result)
+        let oneInitial: Bool = before == 1
+        let oneRecovery: Bool = posts(f) == before + 1
+        return oneInitial && expected && oneRecovery
+    }
+    for reject in [false, true] {
+        check(manualRecovery(rejectCandidate: reject), "K349-01 one recovery POST before the local deadline, candidate 401: \(reject)")
+    }
+
+    // An imported v2 active generation can have a retry deadline without an intent.
+    // Exercise the initial admission gate as well as recovery of an existing intent.
+    func activeDeadline(server: Bool) -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = dueOwner(f), var saved = f.manifest else { return false }
+        let deadline: Double = f.now + 120
+        saved.retryAt = deadline
+        saved.serverRetryAt = server ? deadline : nil
+        f.manifest = saved
+        let background: Bool = deferred(owner.ensureAccess(reason: "sync"))
+        let noBackgroundPost: Bool = posts(f) == 0
+        let press: GitHubAuthResult = owner.ensureAccess(reason: "manual_refresh")
+        let expected: Bool = server ? deferred(press) : f.protectedRead(press)
+        let expectedPosts: Int = server ? 0 : 1
+        let exactPosts: Bool = posts(f) == expectedPosts
+        return background && noBackgroundPost && expected && exactPosts
+    }
+    check(activeDeadline(server: false), "K349-01 manual refresh also passes a local deadline before the initial intent")
+
+    func backgroundWaits(_ reason: String) -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = firstFailure(f, .lost, "response_unknown") else { return false }
+        let result: GitHubAuthResult = owner.ensureAccess(reason: reason)
+        let waiting: Bool = deferred(result)
+        let onePost: Bool = posts(f) == 1
+        let unspent: Bool = f.manifest?.transition?.recoveryAttempts == 0
+        return waiting && onePost && unspent
+    }
+    for reason in ["sync", "api", "maintenance"] {
+        check(backgroundWaits(reason), "K349-02 local deadline suppresses " + reason)
+    }
+
+    // POST starts at 08:00:00 UTC and returns at 08:00:20. Callers supply the
+    // expected offset from 08:00:00, including for the absolute 08:02:00 date.
+    func serverGate(_ status: Int, _ headers: [String: String], _ secondsAfterStart: Double) -> Bool {
+        let f = GHAuthFixture()
+        let expiry: Double = 1_704_096_000
+        f.now = expiry - f.accessTTL
+        f.nextTransportDelay = 20
+        let reason: String = status == 503 ? "response_unknown" : "network_unavailable"
+        guard let owner = firstFailure(f, .status(status, headers), reason) else { return false }
+        let expected: Double = expiry + secondsAfterStart
+        guard f.now == expiry + 20 else { return false }
+        guard let saved = f.manifest, let local = saved.retryAt else { return false }
+        let serverSaved: Bool = saved.serverRetryAt == expected
+        let coversServer: Bool = local >= expected
+        guard serverSaved, coversServer else { return false }
+        if headers.isEmpty, local != expected { return false }
+        f.now = expected - 1
+        let blocked: Bool = deferred(owner.ensureAccess(reason: "manual_refresh"))
+        let beforeRestart: Int = posts(f)
+        let restarted: GitHubAuthOwner = f.owner()
+        let stillBlocked: Bool = deferred(restarted.ensureAccess(reason: "manual_refresh"))
+        let afterRestart: Int = posts(f)
+        f.now = expected
+        let allowed: Bool = f.protectedRead(restarted.ensureAccess(reason: "manual_refresh"))
+        let heldBefore: Bool = beforeRestart == 1
+        let heldAfter: Bool = afterRestart == 1
+        let oneNewPost: Bool = posts(f) == 2
+        return blocked && stillBlocked && heldBefore && heldAfter && allowed && oneNewPost
+    }
+    for seconds in [12, 900] {
+        let headers: [String: String] = ["Retry-After": String(seconds)]
+        let offset: Double = 20 + Double(seconds)
+        check(serverGate(503, headers, offset), "K349-03 numeric Retry-After \(seconds)s from receipt across restart")
+    }
+    let dated: [String: String] = ["retry-after": "Mon, 01 Jan 2024 08:02:00 GMT"]
+    check(serverGate(429, dated, 120), "K349-04 HTTP-date Retry-After across restart")
+    for status in [403, 429] {
+        check(serverGate(status, [:], 80), "K349-05 headerless \(status) protects the deadline assigned on receipt")
+    }
+    check(activeDeadline(server: true), "K349-05 server deadline also protects an active generation without an intent")
+
+    func nextFailureClearsServer(_ next: GHResponseFault, _ reason: String) -> Bool {
+        let f = GHAuthFixture()
+        let refusal: GHResponseFault = .status(429, ["Retry-After": "120"])
+        guard let owner = firstFailure(f, refusal, "network_unavailable"),
+              let deadline = f.manifest?.serverRetryAt else { return false }
+        f.now = deadline
+        f.responseFaults.append(next)
+        let failed: Bool = temporary(owner.ensureAccess(reason: "manual_refresh"), reason)
+        guard let saved = f.manifest, let local = saved.retryAt else { return false }
+        let localOnly: Bool = saved.serverRetryAt == nil
+        let future: Bool = local > f.now
+        let healed: Bool = f.protectedRead(owner.ensureAccess(reason: "manual_refresh"))
+        return failed && localOnly && future && healed
+    }
+    check(nextFailureClearsServer(.noReply, "response_unknown"), "K349-06 unknown response replaces server deadline")
+    check(nextFailureClearsServer(.notSent, "network_unavailable"), "K349-06 proven no-send replaces server deadline")
+
+    func finishedClearsServer(logout: Bool) -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = firstFailure(f, .status(403, [:]), "network_unavailable"),
+              let server = f.manifest?.serverRetryAt else { return false }
+        if logout {
+            guard owner.logoutDetailed().accessDisabled, f.manifest?.signedOut == true else { return false }
+        } else {
+            f.now = server
+            guard f.protectedRead(owner.ensureAccess(reason: "manual_refresh")) else { return false }
+        }
+        guard let saved = f.manifest else { return false }
+        let localCleared: Bool = saved.retryAt == nil
+        let serverCleared: Bool = saved.serverRetryAt == nil
+        return localCleared && serverCleared
+    }
+    check(finishedClearsServer(logout: false), "K349-07 successful publication clears both deadlines")
+    check(finishedClearsServer(logout: true), "K349-07 logout during a server pause clears both deadlines")
+
+    func quietPress(permission: Bool) -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = dueOwner(f) else { return false }
+        f.storeTrace.removeAll()
+        f.readOverride = permission ? .timeout : .locked
+        let reason: String = permission ? "permission_required" : "locked"
+        let first: Bool = temporary(owner.ensureAccess(reason: "manual_refresh"), reason)
+        let attempted: Bool = !f.storeTrace.isEmpty
+        for call in f.storeTrace where call.interactive { return false }
+        let expectedDelay: Double = permission ? .infinity : 600
+        let paused: Bool = owner.keychainRetryDelay() == expectedDelay
+        f.storeTrace.removeAll()
+        f.readOverride = nil
+        // The permission latch is durable. The bounded cooldown belongs to this owner.
+        let next: GitHubAuthOwner = permission ? f.owner() : owner
+        let second: Bool = temporary(next.ensureAccess(reason: "manual_refresh"), reason)
+        let quiet: Bool = f.storeTrace.isEmpty
+        let noPosts: Bool = posts(f) == 0
+        return first && attempted && paused && second && quiet && noPosts
+    }
+    check(quietPress(permission: false), "K349-08 button reads quietly and respects an active store cooldown")
+    check(quietPress(permission: true), "K349-08 button respects a persisted Keychain permission latch")
+
+    func transportLadder(_ fault: GHResponseFault, _ reason: String, jitter: Double) -> Bool {
+        let f = GHAuthFixture()
+        f.jitter = jitter
+        guard let owner = dueOwner(f) else { return false }
+        let delays: [Double] = jitter == 0 ? [10, 30, 60, 300, 600, 600] : [13, 33, 90, 330, 600, 600]
+        for delay in delays {
+            let receipt: Double = f.now + 20
+            f.nextTransportDelay = 20
+            f.responseFaults.append(fault)
+            let result: GitHubAuthResult = owner.ensureAccess(reason: "maintenance")
+            guard temporary(result, reason), let next = f.manifest?.retryAt else { return false }
+            let transportReturned: Bool = f.now == receipt
+            let exactDelay: Bool = next == receipt + delay
+            guard transportReturned, exactDelay else { return false }
+            f.now = next
+        }
+        return true
+    }
+    for jitter: Double in [0, 30] {
+        check(transportLadder(.noReply, "response_unknown", jitter: jitter), "K349-09 unknown-response ladder, jitter \(jitter)")
+        check(transportLadder(.notSent, "network_unavailable", jitter: jitter), "K349-10 offline ladder, jitter \(jitter)")
+    }
+    func identityLadder() -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = dueOwner(f) else { return false }
+        for delay: Double in [60, 300, 600, 600] {
+            f.identityFault = .temporary
+            let result: GitHubAuthResult = owner.ensureAccess(reason: "maintenance")
+            guard temporary(result, "identity_unavailable"), let next = f.manifest?.retryAt else { return false }
+            guard next == f.now + delay else { return false }
+            f.now = next
+        }
+        return posts(f) == 1
+    }
+    check(identityLadder(), "K349-11 identity validation retains the 60/300/600 ladder without another POST")
+
+    func spendUnknown(_ f: GHAuthFixture, attempts: Int) -> Bool {
+        // Use a new owner for each retry. A bad-refresh-token response would stop
+        // immediately, so every attempted POST here gets an explicitly unknown result.
+        for number in 1...attempts {
+            guard let deadline = f.manifest?.retryAt else { return false }
+            f.now = deadline
+            f.responseFaults.append(.noReply)
+            let result: GitHubAuthResult = f.owner().ensureAccess(reason: "maintenance")
+            let held: Bool = f.manifest?.transition?.recoveryAttempts == number
+            let sent: Bool = posts(f) == number + 1
+            guard temporary(result, "response_unknown"), held, sent else { return false }
+        }
+        return true
+    }
+    func exhausted() -> Bool {
+        let f = GHAuthFixture()
+        guard firstFailure(f, .noReply, "response_unknown") != nil, spendUnknown(f, attempts: 5),
+              let deadline = f.manifest?.retryAt else { return false }
+        f.now = deadline
+        let done: Bool = lostResult(f.owner().ensureAccess(reason: "maintenance"))
+        let durable: Bool = lostResult(f.owner().ensureAccess(reason: "manual_refresh"))
+        let sixTotal: Bool = posts(f) == 6
+        return done && durable && sixTotal
+    }
+    check(exhausted(), "K349-12 five unknown recoveries across restarts, then lost_result without a sixth recovery POST")
+
+    func interruptedReservation() -> Bool {
+        let f = GHAuthFixture()
+        guard firstFailure(f, .noReply, "response_unknown") != nil, spendUnknown(f, attempts: 4),
+              let deadline = f.manifest?.retryAt else { return false }
+        f.now = deadline
+        var savedAtStop: Int?
+        f.checkpointAction["after_request_started"] = { () throws -> Void in
+            savedAtStop = f.manifest?.transition?.recoveryAttempts
+            throw GHFixtureError.stopped
+        }
+        _ = f.owner().ensureAccess(reason: "maintenance")
+        let reserved: Bool = savedAtStop == 5
+        let beforeSend: Bool = posts(f) == 5
+        let terminal: Bool = lostResult(f.owner().ensureAccess(reason: "manual_refresh"))
+        let noNewPost: Bool = posts(f) == 5
+        return reserved && beforeSend && terminal && noNewPost
+    }
+    check(interruptedReservation(), "K349-13 last reservation is durable before send and survives a stopped owner")
+
+    func unsentRefund() -> Bool {
+        let f = GHAuthFixture()
+        guard firstFailure(f, .noReply, "response_unknown") != nil, spendUnknown(f, attempts: 4) else { return false }
+        f.responseFaults.append(.notSent)
+        let offline: Bool = temporary(f.owner().ensureAccess(reason: "manual_refresh"), "network_unavailable")
+        let unsent: Bool = f.counts["not_sent", default: 0] == 1
+        let stillFour: Bool = f.manifest?.transition?.recoveryAttempts == 4
+        let before: Int = posts(f)
+        let healed: Bool = f.protectedRead(f.owner().ensureAccess(reason: "manual_refresh"))
+        let noPost: Bool = before == 5
+        let lastPost: Bool = posts(f) == 6
+        return offline && unsent && stillFour && noPost && healed && lastPost
+    }
+    check(unsentRefund(), "K349-14 proven no-send refunds the last reservation across restart")
+
+    func rejectedRecovery() -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = firstFailure(f, .lost, "response_unknown") else { return false }
+        let terminal: Bool = lostResult(owner.ensureAccess(reason: "manual_refresh"))
+        let rejected: Bool = f.counts["refresh_rejected", default: 0] == 1
+        let persisted: Bool = lostResult(f.owner().ensureAccess(reason: "manual_refresh"))
+        let exactPosts: Bool = posts(f) == 2
+        return terminal && rejected && persisted && exactPosts
+    }
+    check(rejectedRecovery(), "K349-15 bad_refresh_token on first recovery immediately persists lost_result")
+
+    func stagedLastResult() -> Bool {
+        let f = GHAuthFixture()
+        guard firstFailure(f, .noReply, "response_unknown") != nil, spendUnknown(f, attempts: 4),
+              let target = f.manifest?.transition?.to else { return false }
+        f.checkpointAction["after_stage"] = { () throws -> Void in throw GHFixtureError.stopped }
+        _ = f.owner().ensureAccess(reason: "manual_refresh")
+        let saved: Bool = f.items[target] != nil
+        let fifth: Bool = f.manifest?.transition?.recoveryAttempts == 5
+        let before: Int = posts(f)
+        let healed: Bool = f.protectedRead(f.owner().ensureAccess(reason: "manual_refresh"))
+        let sameTarget: Bool = f.manifest?.active == target
+        let lastPost: Bool = before == 6
+        let noNewPost: Bool = posts(f) == before
+        return saved && fifth && healed && sameTarget && lastPost && noNewPost
+    }
+    check(stagedLastResult(), "K349-16 fresh owner publishes the saved toRef even at the budget limit without a POST")
+
+    func localTimer() -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = firstFailure(f, .noReply, "response_unknown"),
+              let old = f.manifest?.retryAt else { return false }
+        f.responseFaults.append(.noReply)
+        guard temporary(owner.ensureAccess(reason: "manual_refresh"), "response_unknown"),
+              let current = f.manifest?.retryAt, current > old else { return false }
+        f.monotonicNow = current + 1
+        f.now -= 3600
+        let stale: Bool = deferred(owner.retryAccess(at: old))
+        let unchanged: Bool = f.manifest?.retryAt == current
+        let before: Int = posts(f)
+        let healed: Bool = f.protectedRead(owner.retryAccess(at: current))
+        let noStalePost: Bool = before == 2
+        let oneNewPost: Bool = posts(f) == 3
+        return stale && unchanged && noStalePost && healed && oneNewPost
+    }
+    check(localTimer(), "K349-17 after wall-clock rollback only the matching local timer admits a POST")
+
+    func serverTimer() -> Bool {
+        let f = GHAuthFixture()
+        guard let owner = firstFailure(f, .status(429, ["Retry-After": "900"]), "network_unavailable"),
+              let local = f.manifest?.retryAt, let server = f.manifest?.serverRetryAt else { return false }
+        f.monotonicNow = local + 1
+        f.now -= 3600
+        let blocked: Bool = deferred(owner.retryAccess(at: local))
+        let sameServer: Bool = f.manifest?.serverRetryAt == server
+        let noRecovery: Bool = posts(f) == 1
+        f.now = server
+        let allowed: Bool = f.protectedRead(owner.retryAccess(at: local))
+        let oneRecovery: Bool = posts(f) == 2
+        return blocked && sameServer && noRecovery && allowed && oneRecovery
+    }
+    check(serverTimer(), "K349-18 matching relative timer still honors server time on rollback")
+
+    func manifestCompatibility() -> Bool {
+        // Independent v2 wire sample predating serverRetryAt.
+        let json: String = """
+            {"formatVersion":2,"epoch":"old","retryAt":1234,"failureCount":1,
+             "signedOut":false,"cleanupRefs":[],"uncertainRefs":[]}
+            """
+        let decoder = JSONDecoder()
+        guard var old = try? decoder.decode(GitHubAuthManifest.self, from: Data(json.utf8)) else { return false }
+        guard old.serverRetryAt == nil, old.retryAt == 1234, old.formatVersion == 2 else { return false }
+        let deadline: Double = 1_800_000_123.375
+        old.serverRetryAt = deadline
+        guard let encoded = try? JSONEncoder().encode(old),
+              let object = try? JSONSerialization.jsonObject(with: encoded),
+              let fields = object as? [String: Any],
+              let reread = try? decoder.decode(GitHubAuthManifest.self, from: encoded) else { return false }
+        let field: Double? = fields["serverRetryAt"] as? Double
+        let version: Int? = fields["formatVersion"] as? Int
+        let newVersion: Int = GitHubAuthManifest(epoch: "new").formatVersion
+        let exact: Bool = field == deadline
+        let same: Bool = reread == old
+        let encodedV2: Bool = version == 2
+        let defaultV2: Bool = newVersion == 2
+        return exact && same && encodedV2 && defaultV2
+    }
+    check(manifestCompatibility(), "K349-19 legacy v2 decodes and fractional serverRetryAt round-trips on the v2 wire")
+
+    let identityTime: Double = 1_800_000_000
+    func identityRetry(_ fault: GitHubAuthIdentity) -> Bool {
+        let f = GHAuthFixture()
+        f.now = identityTime - f.accessTTL
+        guard let owner = dueOwner(f) else { return false }
+        let initialReads: Int = f.counts["user_request", default: 0]
+        f.identityFault = fault
+        let first: GitHubAuthResult = owner.ensureAccess(reason: "sync")
+        guard deferred(first), let saved = f.manifest, let local = saved.retryAt,
+              let candidate = saved.transition?.to else { return false }
+        let readsAfterFault: Int = f.counts["user_request", default: 0]
+        let checkedIdentity: Bool = readsAfterFault == initialReads + 1
+        let rotated: Bool = posts(f) == 1
+        let futureRetry: Bool = local > f.now
+        guard checkedIdentity, rotated, futureRetry else { return false }
+
+        switch fault {
+        case .limited(let until):
+            let expected: Double = until ?? local
+            guard saved.serverRetryAt == expected else { return false }
+            f.now = expected - 1
+            let early: GitHubAuthResult = owner.ensureAccess(reason: "manual_refresh")
+            let readsBeforeDeadline: Int = f.counts["user_request", default: 0]
+            let identityHeld: Bool = readsBeforeDeadline == readsAfterFault
+            let postHeld: Bool = posts(f) == 1
+            guard deferred(early), identityHeld, postHeld else { return false }
+            f.now = expected
+        case .temporary:
+            guard saved.serverRetryAt == nil else { return false }
+            // Press immediately while local retryAt is still in the future.
+        default: return false
+        }
+        let retry: GitHubAuthResult = owner.ensureAccess(reason: "manual_refresh")
+        let ready: Bool = f.protectedRead(retry)
+        let readsAfterRetry: Int = f.counts["user_request", default: 0]
+        let validatedOnce: Bool = readsAfterRetry == readsAfterFault + 1
+        let sameCandidate: Bool = f.manifest?.active == candidate
+        let noNewPost: Bool = posts(f) == 1
+        return ready && validatedOnce && sameCandidate && noNewPost
+    }
+    for seconds: Double in [12, 900] {
+        let until: Double = identityTime + seconds
+        check(identityRetry(.limited(until: until)), "K349-50 identity Retry-After \(seconds)s gates manual validation")
+    }
+    check(identityRetry(.limited(until: nil)), "K349-51 headerless identity limit protects the assigned retryAt")
+    check(identityRetry(.temporary), "K349-52 manual refresh immediately retries a temporary identity failure")
 }
 
 // 3.4.1 contract checks use only the independent in-memory issuer/store oracle.

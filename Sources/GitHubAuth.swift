@@ -73,7 +73,19 @@ struct GitHubAuthHTTP {
     var headers: [String: String] = [:]
     var knownNotSent: Bool = false
 }
-enum GitHubAuthIdentity { case ready(userID: String, login: String), temporary, unauthorized }
+enum GitHubAuthIdentity { case ready(userID: String, login: String), temporary, limited(until: Double?), unauthorized }
+
+func githubAuthRetryDeadline(_ headers: [String: String], now: Double) -> Double? {
+    let header: String? = headers.first { (field: Dictionary<String, String>.Element) -> Bool in
+        field.key.lowercased() == "retry-after"
+    }?.value
+    if let raw = header, let seconds = Double(raw), seconds.isFinite, seconds >= 0 {
+        let at: Double = now + seconds
+        return at.isFinite ? at : nil
+    }
+    return quotaRetryAfter(header, now: now)
+}
+
 struct GitHubAuthLogoutResult {
     var accessDisabled: Bool
     var cleanupPending: Bool
@@ -692,6 +704,9 @@ final class GitHubAuthOwner {
         guard try isCurrent(m) else { return .temporary("changed") }
         switch identity {
         case .temporary: return try fail(&m, "identity_unavailable", now: now)
+        case .limited(let until):
+            return try fail(&m, "identity_unavailable", now: dependencies.clock(),
+                            serverDeadline: until, refused: true)
         case .unauthorized:
             if candidate.refreshToken != nil { return try renewCandidate(candidate, manifest: &m, now: now, canPublish: canPublish) }
             return try fail(&m, "candidate_unauthorized", now: now)
@@ -776,16 +791,7 @@ final class GitHubAuthOwner {
         guard try isCurrent(m) else { return .temporary("changed") }
         let unsent: Bool = response.knownNotSent && response.status == 0
         let refused: Bool = response.status == 403 || response.status == 429
-        let header: String? = response.headers.first { (field: Dictionary<String, String>.Element) -> Bool in
-            field.key.lowercased() == "retry-after"
-        }?.value
-        let deadline: Double?
-        if let raw = header, let seconds = Double(raw), seconds.isFinite, seconds >= 0 {
-            let at: Double = receivedAt + seconds
-            deadline = at.isFinite ? at : nil
-        } else {
-            deadline = quotaRetryAfter(header, now: receivedAt)
-        }
+        let deadline: Double? = githubAuthRetryDeadline(response.headers, now: receivedAt)
         if unsent || refused {
             m.transition!.phase = previousPhase
             // Only a proven unsent attempt refunds the durable recovery reservation.

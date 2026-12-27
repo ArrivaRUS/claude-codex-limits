@@ -760,6 +760,8 @@ func runRemoteLimitsC3SelfTests() -> Int {
     catch { print("FAIL C3 temp directory creation"); return 1 }
     defer { try? FileManager.default.removeItem(atPath: root) }
     c3C301(expect); c3C302(expect); c3C303(root, expect); c3C304(expect); c3C305(expect); c3C307(expect); c3C311(expect); c3C312(expect); c3C313(expect); c3C314(root, expect)
+    k349TrackedCards(expect)
+    k349Availability(expect)
     c3Release341Cooldown(expect)
     k342ReaderFreshnessTests(root, expect)
     print("\(failures == 0 ? "OK" : "FAIL") C3 model tests: \(checks) checks; \(failures) failures")
@@ -880,4 +882,53 @@ private func k342ReaderFreshnessTests(_ root: String, _ expect: C3Expect) {
            "K342-V5-wake failed upload after read does not restore state 6")
     expect(http.calls.map { $0.method } == ["GET", "PATCH"] && keys.writes == 0 && keys.deletes == 0,
            "K342-V5-wake offline trap proves successful GET/failed PATCH with no credential mutation")
+}
+
+private func k349TrackedCards(_ check: C3Expect) {
+    var now = C3_NOW
+    var separateReads = 0
+    let controller = RemoteManualRefreshController(clock: { () -> Date in now },
+        read: { (finish: @escaping (Bool) -> Void) -> Void in separateReads += 1; finish(true) })
+    func cardLine() -> String {
+        let phase: RemoteManualPhase = controller.phase(now: now)
+        return c3Presentation(c3View(), language: "en", now: now, manual: phase).statusLine
+    }
+    let first = controller.trackRefresh()
+    let reading: Bool = cardLine() == "Reading GitHub…"
+    first(true)
+    let checked: Bool = cardLine() == "GitHub checked 16:00"
+    check(reading && checked && separateReads == 0, "K349-41 full pass shows reading then its success on the card with zero extra reads")
+    now = C3_NOW.addingTimeInterval(5)
+    let second = controller.trackRefresh()
+    first(true)
+    let newFlight: Bool = cardLine() == "Reading GitHub…"
+    second(false)
+    let failed: Bool = cardLine() == "GitHub didn't respond"
+    now = C3_NOW.addingTimeInterval(34.999)
+    let blocked: Bool = !controller.request() && separateReads == 0
+    now = C3_NOW.addingTimeInterval(35)
+    let admitted: Bool = controller.request() && separateReads == 1
+    check(newFlight && failed && blocked && admitted, "K349-42 tracked failure supersedes old success, request still observes the 30s boundary")
+}
+
+private func k349Availability(_ check: C3Expect) {
+    let empty: LimitData = c3Absent()
+    func available(_ phase: SyncPhase, _ cards: [AccountView]) -> Bool {
+        let frame = RemoteAccountFrame(now: C3_NOW, sync: ReaderSyncState(phase: phase),
+            allViews: cards, visibleViews: cards, displayedViews: cards)
+        return withRemoteRenderScene(frame: frame, timeZone: C3_ZONE, manual: .idle) { () -> Bool in
+            remoteRefreshAvailable(empty, empty)
+        }
+    }
+    let remote: AccountView = c3View()
+    var localSource = remote
+    localSource.isLocal = true
+    var cli = localSource
+    cli.data.source = nil
+    let emptyOn: Bool = available(.on, [])
+    let emptyOff: Bool = !available(.off, [])
+    let localOnly: Bool = !available(.off, [cli])
+    let cached: Bool = available(.off, [remote])
+    let mirrored: Bool = available(.off, [localSource])
+    check(emptyOn && emptyOff && localOnly && cached && mirrored, "K349-44 refresh with no cards when on, old remote/source rule when off")
 }

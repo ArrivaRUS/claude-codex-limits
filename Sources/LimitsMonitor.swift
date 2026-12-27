@@ -2578,10 +2578,16 @@ private func makeProductionGitHubAuth() -> GitHubAuthOwner {
         },
         saveManifest: { try githubAuthAtomicSave($0, path: path) },
         readStore: { githubAuthRead($0) }, stageStore: { githubAuthStage($0, $1) }, deleteStore: { githubAuthDelete($0) },
-        transport: githubAuthOAuthTransport, identity: { token in
+        transport: githubAuthOAuthTransport, identity: { (token: String) -> GitHubAuthIdentity in
             let r = syncHTTP("https://api.github.com/user", "GET",
                 ["Authorization": "Bearer \(token)", "Accept": "application/vnd.github+json", "User-Agent": "ClaudeCodexLimits"], nil, 20)
             if r.status == 401 { return .unauthorized }
+            let limited: Bool = r.status == 403 || r.status == 429
+            if limited {
+                let now: Double = Date().timeIntervalSince1970
+                let until: Double? = githubAuthRetryDeadline(r.headers, now: now)
+                return .limited(until: until)
+            }
             guard r.status == 200, let data = r.data,
                   let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let id = j["id"] as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID(),
@@ -2704,8 +2710,9 @@ final class GitHubSync {
     private var keychainBackoffUntil = Date.distantPast
     private var retryWork: DispatchWorkItem?
     private var authRetry: (at: Double, work: DispatchWorkItem)?
+    var authRetryScheduler: ((TimeInterval, DispatchWorkItem) -> Void)? = nil
     // Under lock, including time waiting for q and a deferred Codex publication.
-    private enum RefreshButton { case idle(Double), connecting(epoch: String?), syncing(Double) }
+    private enum RefreshButton { case idle(Double), connecting(epoch: String?), syncing(Double, read: Bool) }
     private var refreshButton: RefreshButton = .idle(-Double.infinity)
     private var transientFailure = false
     private var keychainRetryDeadline = KeychainRetryDeadline()
@@ -2907,9 +2914,11 @@ final class GitHubSync {
         guard let owner = authOwner else { return nil }
         let snapshot = owner.snapshot()
         let storePaused: Bool = owner.keychainRetryDelay() != nil
-        if case .temporary(let reason) = result, !syncShowsKeychainRetry(reason),
-           !storePaused, let at = snapshot.retryAt, at.isFinite {
-            scheduleAuthRetry(at: at, fromRetry: fromRetry)
+        if case .temporary(let reason) = result, !storePaused {
+            // An unrelated temporary failure may have no manifest snapshot.
+            if let at = snapshot.retryAt, at.isFinite, !syncShowsKeychainRetry(reason) {
+                scheduleAuthRetry(at: at, fromRetry: fromRetry)
+            }
         } else {
             cancelAuthRetry()
         }
@@ -3391,7 +3400,11 @@ final class GitHubSync {
             self.syncBody(force: false, elapsedRetryAt: deadline)
         }
         authRetry = (deadline, work)
-        q.asyncAfter(deadline: .now() + delay, execute: work)
+        if let schedule = authRetryScheduler {
+            schedule(delay, work)
+        } else {
+            q.asyncAfter(deadline: .now() + delay, execute: work)
+        }
     }
 
     // One relative deadline on the existing serial sync queue; UI changes only
@@ -3465,18 +3478,19 @@ final class GitHubSync {
             self.lock.unlock()
             var readable: Bool = false
             switch button {
-            case .idle: return
+            case .idle: break
             case .connecting:
-                self.syncBody(force: true, manualRefresh: true) { (outcome: SyncOutcome) -> Void in
-                    readable = outcome.readable
-                }
+                self.syncBody(force: true, manualRefresh: true)
             case .syncing:
                 if let pass = unwrittenPass, self.validatingSession?.pass == pass, self.clock() >= self.backoffUntil {
                     _ = self.writePublisher(passId: pass)
                 }
             }
             self.setUI { (_: inout SyncUIState) -> Void in
-                if case .syncing(let start) = self.refreshButton { self.refreshButton = .idle(start) }
+                if case .syncing(let start, let didRead) = self.refreshButton {
+                    readable = didRead
+                    self.refreshButton = .idle(start)
+                }
             }
             if let completion = completion {
                 let result: Bool = readable
@@ -3666,7 +3680,7 @@ final class GitHubSync {
             guard case .connecting(let epoch) = button else { return }
             let start: Double = buttonClock()
             defer {
-                setUI { (_: inout SyncUIState) -> Void in self.refreshButton = .syncing(start) }
+                setUI { (_: inout SyncUIState) -> Void in self.refreshButton = .syncing(start, read: false) }
             }
             guard ui.phase == .on, clock() >= backoffUntil else { return }
             if let epoch = epoch, authOwner?.snapshot().epoch != epoch { return }
@@ -3868,7 +3882,13 @@ final class GitHubSync {
             if self.authOwner == nil || cycleAccess?.epoch != "legacy" {
                 try self.writeRemoteCache(cache)
             }
-            self.lock.lock(); self._remote = cache; self.lock.unlock()
+            self.lock.lock()
+            self._remote = cache
+            // A later PATCH can fail without invalidating the published read.
+            if manualRefresh, case .syncing(let start, _) = self.refreshButton {
+                self.refreshButton = .syncing(start, read: true)
+            }
+            self.lock.unlock()
             let ms = self.machineList()
             let ok = readAt, pushed = d.object(forKey: "syncPushedAt") as? Date
             d.set(ok, forKey: "syncLastOkAt")
@@ -8405,7 +8425,10 @@ final class LimitsPanelView: NSView, NSTextFieldDelegate {
                 let screenRect = window.map { $0.convertToScreen(convert(visible, to: nil)) } ?? visible
                 let element = NSAccessibilityElement()
                 element.setAccessibilityRole(.staticText); element.setAccessibilityFrame(screenRect)
-                element.setAccessibilityLabel(tr("Ошибка GitHub", "GitHub error"))
+                let connecting: Bool = syncUIState().authReason == "renewing"
+                let label: String = connecting ? tr("Подключение к GitHub", "GitHub connection")
+                                               : tr("Ошибка GitHub", "GitHub error")
+                element.setAccessibilityLabel(label)
                 element.setAccessibilityParent(self); element.setAccessibilityValue(hit.tooltip ?? "")
                 accessibleChildren.append(element)
             }
@@ -10149,9 +10172,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         let admission = refresh.admitCoordination(now: now)
         guard case .start = admission, let ticket = refresh.flight else { return false }
-        let sharedRefresh: Bool = coordinating && refreshAll
-        // Another button pass already covers this click. Do not enqueue a fallback.
-        if sharedRefresh, !GitHubSync.shared.reserveRefresh() { return true }
+        let sharedRefresh: Bool = coordinating && refreshAll && GitHubSync.shared.reserveRefresh()
+        let finishRead: ((Bool) -> Void)? = sharedRefresh ? remoteManualRefresh?.trackRefresh() : nil
         quotaStates["codex"] = refresh
         if !scheduled { c4LastManualRead = now; c4CodexManualStartedAt = Date(timeIntervalSince1970: now); c4CodexManualPhase = .reading }
         // A B2 skip leaves the attempt untouched. A separate reader cadence stops
@@ -10161,7 +10183,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mirror = autoStates["codex"] ?? AutoPollState(), mirrorId = c4MirroredLocalId
         c4PollQueue.async { [weak self] () -> Void in
             guard let self = self else {
-                if sharedRefresh { GitHubSync.shared.finishRefresh() }
+                if sharedRefresh { GitHubSync.shared.finishRefresh(completion: finishRead) }
                 return
             }
             let ids = readLocalAccountIds(products: ["codex"])
@@ -10171,7 +10193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     var state = self.quotaState("codex"); _ = state.complete(ticket, retryAfter: nil); self.quotaStates["codex"] = state
                     if !scheduled {
                         c4CodexManualPhase = .idle
-                        if sharedRefresh { GitHubSync.shared.finishRefresh(completion: remoteManualRefresh?.trackRefresh()) }
+                        if sharedRefresh { GitHubSync.shared.finishRefresh(completion: finishRead) }
                         else if !refreshAll { remoteManualRefresh?.request() }
                     }
                     self.saveAutoStates()
@@ -10185,13 +10207,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let passId = UUID()
             // Only the first coordinated read carries the click. C4's own stale
             // session recovery remains an ordinary background read.
-            var firstRead: Bool = sharedRefresh
+            var firstRead: Bool = !scheduled
             var wrote: Bool = false
             func readForCoordination(_ callback: @escaping (SyncOutcome) -> Void) {
-                let manual: Bool = firstRead
+                let manual: Bool = firstRead && sharedRefresh
+                // An ordinary Codex read can still update the cards. No button
+                // reservation or extra GET is needed for this deferred-write read.
+                let ordinaryRead: ((Bool) -> Void)?
+                if firstRead, !sharedRefresh {
+                    ordinaryRead = DispatchQueue.main.sync { () -> ((Bool) -> Void)? in
+                        remoteManualRefresh?.trackRefresh()
+                    }
+                } else { ordinaryRead = nil }
                 firstRead = false
                 GitHubSync.shared.syncNow(mode: .full, deferWrite: true, passId: passId,
                                           manualRefresh: manual) { (outcome: SyncOutcome) -> Void in
+                    ordinaryRead?(outcome.readable)
                     c4PollQueue.async { () -> Void in callback(outcome) }
                 }
             }
@@ -10247,14 +10278,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                })
             let controller = C4TickController(state: state, myId: GitHubSync.shared.machineId, localId: localId, dependencies: dependencies)
             self.c4ActiveController = controller
-            controller.tick(manual: !scheduled) { [weak self, weak controller] () -> Void in
-                if sharedRefresh { GitHubSync.shared.finishRefresh(unwrittenPass: wrote ? nil : passId) }
+            // Keep the controller alive through its asynchronous phases and timeout.
+            controller.tick(manual: !scheduled) { [weak self] () -> Void in
+                if sharedRefresh {
+                    GitHubSync.shared.finishRefresh(unwrittenPass: wrote ? nil : passId, completion: finishRead)
+                }
                 guard let self = self else { return }
-                let poll = controller?.state.poll
+                let poll: AutoPollState = controller.state.poll
                 self.c4ActiveController = nil
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { () -> Void in
                     var refresh = self.quotaState("codex")
-                    _ = refresh.complete(ticket, retryAfter: poll?.serverRetryAt); self.quotaStates["codex"] = refresh
+                    _ = refresh.complete(ticket, retryAfter: poll.serverRetryAt); self.quotaStates["codex"] = refresh
                     self.c4NextCoordinationRead = GitHubSync.shared.ui.phase == .on ? Date().timeIntervalSince1970 + 600 : 0
                     if !scheduled, case .reading? = c4CodexManualPhase { c4CodexManualPhase = .failed }
                     self.saveAutoStates()
@@ -10751,6 +10785,14 @@ extension GitHubSync {
     /// Selftest seam: the private URL gate of `gh` and the in-memory HTTP backoff.
     func selfTestGHStatus(_ path: String, token: String) -> Int { gh(path, token: token).status }
     var selfTestBackoffUntil: Date { backoffUntil }
+    // Tests deliver captured timer callbacks on their original serial executor.
+    var selfTestRefreshQueue: DispatchQueue { q }
+    // Read on the sync queue, after the previously submitted button/login work.
+    var selfTestRefreshSnapshot: (ui: SyncUIState, retry: (at: Double, work: DispatchWorkItem)?) {
+        q.sync { () -> (ui: SyncUIState, retry: (at: Double, work: DispatchWorkItem)?) in
+            (ui, authRetry)
+        }
+    }
     func selfTestWaitForQueue() -> Bool {
         let done = DispatchSemaphore(value: 0)
         q.async { done.signal() }
@@ -11102,6 +11144,19 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
     check(remoteLimitsC2Failures == 0, "C2 remote-limits selftests (C2-01…C2-09)")
     check(runRemoteLimitsC3SelfTests() == 0, "C3 remote-limits model selftests (part A)")
     check(runRemoteLimitsC3BSelfTests() == 0, "C3 remote-limits model selftests (part B)")
+    for lang in ["ru", "en"] {
+        let en: Bool = lang == "en"
+        let retry: String = en ? "No reply from GitHub. Retrying; or click Refresh." : "GitHub не ответил. Повторяем, можно нажать «Обновить»."
+        let connecting: String = en ? "Connecting to GitHub…" : "Подключаемся к GitHub…"
+        let expired: String = en ? "GitHub sign-in has expired. Sign in again." : "Вход в GitHub устарел. Войдите заново."
+        let cases: [(String, String)] = [("response_unknown", retry), ("network_unavailable", retry),
+            ("backoff", retry), ("renewing", connecting), ("lost_result", expired)]
+        for (reason, expected) in cases {
+            let message: String = githubAuthMessage(reason, language: lang)
+            check(message == expected, "K349-43 exact GitHub copy " + lang + " " + reason)
+        }
+    }
+    k349NoticeWidths(check)
     let k344Render = runRemoteLimitsC5SelfTests(check: check)
     runGitHubKeychain341OwnerSelfTests(check: check)
     runGitHubKeychain341AdapterSelfTests(check: check)
@@ -11138,6 +11193,7 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
           "C3-10 209 C3-B preview scenes")
     check(runRemoteLimitsC5AppKitTests(previewDir: previewDir, files: &previewFiles, check: check) == 4,
           "C5-25/26 actual render checks and four mockup previews")
+    k349PanelRefresh(check)
     k344Render(check)
     runRemoteSignInAppKitSelfTests(check: check)
     watchdog.begin("Manual refresh UI setup")
@@ -12167,6 +12223,18 @@ if CommandLine.arguments.contains("--sync-selftest") {
         print("\(ok ? "OK" : "FAIL") \(label)")
         if !ok { failures += 1 }
     }
+    let refreshWatchdog = AppKitSelfTestWatchdog.shared
+    refreshWatchdog.begin("K349 sync queue, auth retries and card completion")
+    k349SyncTests(root: selfTestRoot, coordinated: { (fixture: GitHubSync, writerRan: Bool, reader: RemoteManualRefreshController) -> Bool in
+        guard fixture.reserveRefresh() else { return false }
+        let completion: (Bool) -> Void = reader.trackRefresh()
+        let pass = UUID()
+        fixture.syncNow(mode: .full, deferWrite: true, passId: pass, manualRefresh: true)
+        if writerRan { fixture.syncNow(mode: .writeOnly, passId: pass) }
+        fixture.finishRefresh(unwrittenPass: writerRan ? nil : pass, completion: completion)
+        return true
+    }, check: expect)
+    refreshWatchdog.stop()
     let api = "https://api.github.com"
     let gistURL = api + "/gists/selftest-gist"
     let rawURL = "https://gist.githubusercontent.com/u/selftest-gist/raw/abc/machine-aa.json"

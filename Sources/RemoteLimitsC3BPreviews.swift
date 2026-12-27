@@ -4585,3 +4585,71 @@ func runRemoteLimitsC5AppKitTests(previewDir: URL, files: inout [String], check:
     check(written == 4, "C5-26 four actual Advanced @2x PNGs saved")
     return written
 }
+
+// A drawn production refresh control with both local monitors paused. Dispatch
+// the control action with an explicit target, without requiring keyboard focus.
+func k349PanelRefresh(_ check: (Bool, String) -> Void) {
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    let savedSync = SYNC_PREVIEW
+    let savedViews = REMOTE_ACCOUNT_VIEWS_PREVIEW
+    defer {
+        defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain)
+        SYNC_PREVIEW = savedSync
+        REMOTE_ACCOUNT_VIEWS_PREVIEW = savedViews
+    }
+    let empty = LimitData(present: false)
+    var prefs = k348Preferences(saved, language: "ru", advanced: false)
+    prefs["monitor_claude"] = false
+    prefs["monitor_codex"] = false
+    defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+    SYNC_PREVIEW = SyncUIState(phase: .on)
+    REMOTE_ACCOUNT_VIEWS_PREVIEW = []
+    let height: CGFloat = ceil(mainPanelHeight(empty, empty))
+    let bounds = CGRect(x: 0, y: 0, width: PANEL_W, height: height)
+    let view = LimitsPanelView(frame: bounds)
+    let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = view
+    defer { window.close() }
+    view.claude = empty
+    view.codex = empty
+    let pasteboard = k348Pasteboard()
+    view.snapshotPasteboard = pasteboard
+    defer { pasteboard.releaseGlobally() }
+    var presses = 0
+    view.onRefresh = { () -> Void in presses += 1 }
+    let drew: Bool = k348DrawView(view)
+    let control = view.subviews.first { (child: NSView) -> Bool in child.identifier?.rawValue == "refresh" } as? NSButton
+    let enabled: Bool = control?.isEnabled == true && control?.isHidden == false
+    if drew, enabled, let button = control {
+        button.performClick(nil)
+    }
+    check(drew && enabled && presses == 1, "K349-45 actual Refresh button delivers onRefresh exactly once with no cards")
+}
+
+// CoreText fitting uses fonts and an attributed string, no NSApplication or window.
+func k349NoticeWidths(_ check: (Bool, String) -> Void) {
+    let defaults = UserDefaults.standard
+    let saved = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+    defer { defaults.setVolatileDomain(saved, forName: UserDefaults.argumentDomain) }
+    var prefs = saved
+    for language in ["ru", "en"] {
+        prefs["lang"] = language
+        defaults.setVolatileDomain(prefs, forName: UserDefaults.argumentDomain)
+        let state = SyncUIState(phase: .on, authReason: "renewing", lastError: "old error", lastErrorAt: Date(timeIntervalSince1970: 0))
+        let expected: String = language == "ru" ? "Подключаемся к GitHub…" : "Connecting to GitHub…"
+        let settings: RemoteSettingsErrorPresentation = remoteSyncErrorPresentation(state)
+        let line: Bool = settings.lines == [expected]
+        check(line && settings.text == expected, "K349-46 Settings renders only the connecting message in " + language)
+
+        let unknown = SyncUIState(phase: .on, authReason: "response_unknown")
+        let full: String = syncWarning(unknown) ?? ""
+        // Same Advanced history slot, font and fitter as drawAdvanced's notice.
+        let fitted: NSAttributedString = fitAttr(full, maxW: ADV_IW) { (value: String) -> NSAttributedString in
+            ctAttr(value, ctFont(10.5, .regular), cg(ADV_WARN))
+        }
+        let copy: String = githubAuthMessage("response_unknown", language: language)
+        check(full == copy && fitted.string == copy, "K349-47 full response_unknown fits the history warning line in " + language)
+    }
+}
