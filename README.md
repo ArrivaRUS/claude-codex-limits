@@ -64,7 +64,7 @@ The interval is this Mac's current fixed/Auto interval or the other machine's pu
 
 Separately from the dots, a card says when its source machine has not reported for more than 30 minutes, when that machine needs its CLI sign-in renewed (the advice is about that machine, not this Mac), when the provider asked to wait, or when this Mac's own GitHub sync is stalled. The last values stay visible with their age. If a Claude Code or Codex card from another machine needs sign-in, click it to open **Sign in on &lt;machine&gt;** in the panel, with terminal commands and **Copy** buttons. Run the commands on that machine; the card updates automatically after its next poll.
 
-- **Refresh now** on a card whose account is not signed in on this Mac only re-reads GitHub (30-second guard); the Mac never asks Anthropic or OpenAI about such an account.
+- With GitHub sync on, **Refresh now** in the panel header starts a full GitHub sync, at most once every 5 seconds, including for accounts not signed in on this Mac. It bypasses the app's own pause after a GitHub error, but respects GitHub's retry deadline. The Mac never asks Anthropic or OpenAI about an account that is not signed in here.
 - **Coordination.** When one Codex account is signed in on the Mac and on a server, a machine skips its own request while another machine has just polled that account, so the account is not polled twice within 15 minutes. A provider's Retry-After is honoured by every machine of that account (a deadline received from another machine for at most 24 hours).
 - **Menu bar.** It shows the account signed in on this Mac, otherwise the first account of that product. With two or more accounts of a product, pick one in Settings → **In the menu bar**.
 - **Accounts.** Settings → **Accounts** lists every account; you can hide a card on this Mac or edit its label with the pencil. The editor starts with the current label selected. Labels allow up to **32 Unicode scalars**, without `@`, `/` or `\` (including their fullwidth forms); line breaks and control characters are removed. Enter saves, Esc cancels; an empty label or **Reset** restores the default. Labels sync between machines, with the latest edit winning.
@@ -185,7 +185,7 @@ See [RU/EN release notes and verification limits](docs/keychain-quiet-release.md
 
 ## Features
 
-Refresh and interval instructions cover macOS 3.4.8 and **Linux 0.5.2**.
+Refresh and interval instructions cover macOS 3.4.9 and **Linux 0.5.2**.
 
 - **Two products, one glance** — Claude Code (orange) stacked over Codex, `session / weekly` percentages, or weekly only when the account has no 5-hour window.
 - **Live data** — both read usage from the same backends their CLIs use. When a fresh reading is unavailable, the card marks retained data as stale.
@@ -201,7 +201,7 @@ Refresh and interval instructions cover macOS 3.4.8 and **Linux 0.5.2**.
 - **Click a card** to open the relevant limits page in your browser; a Claude Code or Codex card from another machine that needs sign-in opens **Sign in on &lt;machine&gt;** in the panel.
 - **Choose what this Mac polls.** Settings → **Poll on this computer** offers independent Claude Code and Codex switches in both panel views. A product that is off is not polled and its sign-in and logs are not read on this Mac; its usage from this Mac is excluded from new sync uploads. Accounts of that product from other computers stay visible. Existing local history is kept; re-enabling catches up from the logs. The choice is saved per computer.
 - **One or both** — if only Claude Code or only Codex is set up, the tray and popover collapse to a single row / single card.
-- **Refresh now** — the small icon beside Settings requests fresh limits without waiting for the local schedule or error backoff. Each provider has a 30-second guard and one request at a time; server Retry-After still applies. Status and data time fit inside each card. With GitHub sync on, accounts not signed in on this Mac are refreshed by re-reading GitHub, and the Mac's own Codex account follows the 15-minute floor described in [How Auto polling works](#how-auto-polling-works).
+- **Refresh now** — the small icon beside Settings requests fresh limits without waiting for the local schedule or error backoff. Anthropic and OpenAI each keep their 30-second guard and one request at a time; server Retry-After still applies. Status and data time fit inside each card. With GitHub sync on, the button also starts a full GitHub sync at most once every 5 seconds, bypassing the app's own pause after a GitHub error while respecting GitHub's retry deadline. Accounts not signed in on this Mac get their readings from GitHub, and the Mac's own Codex account follows the 15-minute floor described in [How Auto polling works](#how-auto-polling-works).
 - **Refresh interval** — choose **15 minutes / 30 minutes / 1 hour / 4 hours**. The default is 30 minutes; saved supported choices are preserved, and old 1/5-minute settings migrate to 30 minutes.
 - **Adaptive polling (A)** — active usage returns polling to 15 minutes; quiet readings extend it to 30 minutes, 1 hour, then 4 hours, independently per provider. Auto highlights A and the actual intervals of enabled providers; different intervals highlight both segments. Tooltips map intervals to providers; there is no separate frequency label. With both subscriptions off, no interval is highlighted; A may remain selected. Auto is off by default.
 - **Sound alerts (optional)** — a cheerful chime when a 5h or weekly limit *resets*, and a sad shutdown‑style tone when **any** limit is *reached*, per‑model ones included; choose a sound per event in the in‑app settings (⚙). The 5-hour sound settings appear only when at least one account, including a hidden one, has a 5-hour window; they return with your previous choice when the window reappears.
@@ -301,7 +301,7 @@ you turn it on in Settings.
 
 ### 2. From the .dmg
 
-1. Download `ClaudeCodexLimits-3.4.8.dmg` from the [macOS 3.4.8 release](../../releases/tag/v3.4.8).
+1. Download `ClaudeCodexLimits-3.4.9.dmg` from the [macOS 3.4.9 release](../../releases/tag/v3.4.9).
 2. Open it and drag **Claude Codex Limits** into **Applications**.
 3. Launch it. The build isn't notarized, so on **macOS Sequoia / Tahoe** the first
    launch is blocked. Do this once:
@@ -343,7 +343,7 @@ Linux **0.5.2** is the current Linux release. Earlier versions were tested on As
 percentages, the popover with the simple and Advanced views, and usage sync with the Mac through
 the same gist.
 
-1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.8.
+1. Download `claude-codex-limits_0.5.2_all.deb` from [Linux 0.5.2](https://github.com/ArrivaRUS/claude-codex-limits/releases/tag/linux-v0.5.2). Linux releases are not marked Latest; Latest is macOS 3.4.9.
 2. Double-click it and press Install, or install it from a terminal:
    ```bash
    sudo apt install ./claude-codex-limits_0.5.2_all.deb
@@ -357,11 +357,11 @@ Details: [linux/README.md](linux/README.md) (in Russian).
 
 ## Usage
 
-For macOS 3.4.8 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
+For macOS 3.4.9 and **Linux 0.5.2**. Enable the required subscriptions in Settings and sign in through the corresponding CLI.
 
 - **Left‑click** the tray icon → open/close the popover.
 - **Click a card** → open that product's limits page in the browser; on the Mac, a Claude Code or Codex card from another machine that needs sign-in opens instructions for that machine in the panel.
-- **Refresh now** → click the small icon beside Settings. Manual refresh bypasses the local schedule/error backoff, preserves the selected mode and respects each provider's 30-second guard, active request and server Retry-After. On Linux, opening the panel alone does not request fresh limits.
+- **Refresh now** → click the small icon beside Settings. Manual refresh bypasses the local schedule/error backoff, preserves the selected mode and respects the 30-second guard, active request and server Retry-After for Anthropic and OpenAI. On macOS with GitHub sync on, it also starts a full GitHub sync at most once every 5 seconds, bypassing the app's own pause after a GitHub error while respecting GitHub's retry deadline. On Linux, opening the panel alone does not request fresh limits.
 - **Read each card's result** → providers finish independently. Unchanged live values count as success; fallback retains the old data time. Use **Retry** on the failed card once its wait ends; its tooltip separates data time from the next automatic attempt.
 - **Restore access on Linux** → follow the affected card's instructions: start `claude` and run `/login`, or run `codex login`. For file read/save errors, check that the CLI runs as your user, its credential file is accessible and disk space is available. Login and permissions are not requested automatically.
 - **Interval buttons** → **15 min / 30 min / 1 h / 4 h** selects fixed polling; **A** selects Auto. Auto highlights A and enabled providers' actual intervals together; different intervals highlight both, and both subscriptions off means no highlighted interval. No separate frequency or snapshot-pace annotation; forecasts remain.
@@ -372,12 +372,12 @@ For macOS 3.4.8 and **Linux 0.5.2**. Enable the required subscriptions in Settin
 
 Activity means an increase of at least 1 percentage point per 15 minutes in any comparable limit, measured over the time between readings. The first response establishes a baseline; limit window resets are not consumption. Local token logs are checked every 2 minutes without an API request: three distinct events with positive token usage in the past 15 minutes also restore 15-minute polling.
 
-Opening the panel in Auto keeps its schedule. Errors and cached responses extend automatic polling's pause; local activity cannot shorten error backoff. **Refresh now** bypasses that local pause, subject to the provider's 30-second guard, active request and actual server retry deadline in the published versions described here. Without GitHub sync, activity exclusively on another computer is detected at the next API poll, which can take up to 4 hours during a quiet period. With [limits from other computers](#limits-from-other-computers), the Mac also uses fresh readings of the same account from other machines to accelerate Auto. Refresh now for the Mac's own Codex account asks OpenAI at most once per 15 minutes for that account across machines (16 minutes after another machine's attempt) and otherwise only re-reads GitHub. History sync keeps its own schedule.
+Opening the panel in Auto keeps its schedule. Errors and cached responses extend automatic polling's pause; local activity cannot shorten error backoff. **Refresh now** bypasses that local pause, subject to the 30-second guard, active request and actual server retry deadline for Anthropic and OpenAI. Without GitHub sync, activity exclusively on another computer is detected at the next API poll, which can take up to 4 hours during a quiet period. With [limits from other computers](#limits-from-other-computers), the Mac also uses fresh readings of the same account from other machines to accelerate Auto. Refresh now for the Mac's own Codex account asks OpenAI at most once per 15 minutes for that account across machines (16 minutes after another machine's attempt) and otherwise still runs a full GitHub sync. History sync keeps its own automatic schedule.
 
 ## Build a release
 
 ```bash
-./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.8.dmg
+./scripts/make-dmg.sh     # → dist/ClaudeCodexLimits-3.4.9.dmg
 ```
 
 ## Project layout
