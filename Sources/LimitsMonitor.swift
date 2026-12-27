@@ -2628,15 +2628,16 @@ func githubAuthMessage(_ reason: String, language: String) -> String {
     switch reason {
     case "cleanup_pending": return english ? "Signed out here; secure-storage cleanup is pending. Retrying automatically." : "Вход на этом компьютере отключён; очистка хранилища ещё не завершена. Повторим автоматически."
     case "login_incomplete": return english ? "Sign-in was not completed. Try signing in again." : "Вход не завершён. Попробуйте войти заново."
-    case "renewing": return english ? "Renewing GitHub sign-in automatically…" : "Автоматически продлеваем вход в GitHub…"
+    case "renewing": return english ? "Connecting to GitHub…" : "Подключаемся к GitHub…"
     case "missing": return english ? "Sign-in is missing from secure storage. Sign in again." : "Вход не найден в защищённом хранилище. Войдите заново."
-    case "lost_result": return english ? "Couldn't recover the renewal result. Sign in again." : "Не удалось восстановить результат продления. Войдите заново."
+    case "lost_result": return english ? "GitHub sign-in has expired. Sign in again." : "Вход в GitHub устарел. Войдите заново."
     case "bad_refresh_token", "refresh_expired", "access_expired", "revoked": return english ? "GitHub sign-in needs renewal. Sign in again." : "Необходимо обновить вход в GitHub. Войдите заново."
     case "incomplete_candidate", "identity_changed", "corrupt": return english ? "Couldn't verify the saved sign-in. Sign in again." : "Не удалось проверить сохранённый вход. Войдите заново."
     case "locked", "permission_required", "timeout": return english ? "Keychain needs permission. Click Retry Keychain access, then choose “Always Allow” in the “security” prompt" : "Связке ключей нужно разрешение. Нажмите «Повторить доступ к Связке ключей» и в окне «security» нажмите «Разрешать всегда»"
     case "credential_too_large": return english ? "Couldn't save sign-in: the Keychain command exceeds 2048 bytes." : "Не удалось сохранить вход: команда Связки ключей превышает 2048 байт."
     case "unreachable": return english ? "No access to Keychain. Click Retry Keychain access." : "Нет доступа к Связке ключей. Нажмите «Повторить доступ к Связке ключей»."
-    case "response_unknown": return english ? "Renewal response is unavailable; checking saved sign-in." : "Ответ продления недоступен; проверяем сохранённый вход."
+    case "response_unknown", "network_unavailable", "backoff":
+        return english ? "No reply from GitHub. Retrying; or click Refresh." : "GitHub не ответил. Повторяем, можно нажать «Обновить»."
     case "identity_unavailable", "candidate_unauthorized", "login_pending": return english ? "Sign-in is saved; waiting for GitHub verification." : "Вход сохранён; ждём проверки GitHub."
     default: return english ? "Sign-in is temporarily unavailable; retrying automatically." : "Вход временно недоступен; повторим автоматически."
     }
@@ -2702,6 +2703,10 @@ final class GitHubSync {
     private var backoffUntil = Date.distantPast
     private var keychainBackoffUntil = Date.distantPast
     private var retryWork: DispatchWorkItem?
+    private var authRetry: (at: Double, work: DispatchWorkItem)?
+    // Under lock, including time waiting for q and a deferred Codex publication.
+    private enum RefreshButton { case idle(Double), connecting(epoch: String?), syncing(Double) }
+    private var refreshButton: RefreshButton = .idle(-Double.infinity)
     private var transientFailure = false
     private var keychainRetryDeadline = KeychainRetryDeadline()
     private var keychainRetryWork: DispatchWorkItem?
@@ -2769,7 +2774,21 @@ final class GitHubSync {
         _ui.lastErrorAt = defaults.object(forKey: "syncLastErrorAt") as? Date
     }
 
-    var ui: SyncUIState { lock.lock(); defer { lock.unlock() }; return _ui }
+    var ui: SyncUIState {
+        lock.lock()
+        var state: SyncUIState = _ui
+        let button: RefreshButton = refreshButton
+        lock.unlock()
+        // Overlay only. A queued click must never persist a progress message.
+        if case .connecting = button, state.phase == .on, state.keychainIssue == nil {
+            let renewing: Bool = authOwner?.snapshot().state == "renewing"
+            if state.authReason != nil || renewing {
+                state.authState = "renewing"
+                state.authReason = "renewing"
+            }
+        }
+        return state
+    }
     func remoteDays() -> [String: [String: [String: DayModelUsage]]] {
         let snapshot = authOwner?.snapshot() // Nonsecret memory snapshot; no credential I/O.
         lock.lock(); defer { lock.unlock() }
@@ -2884,10 +2903,17 @@ final class GitHubSync {
     }
 
     /// Only nonsecret snapshots reach rendering. All owner/store I/O runs on the sync queue.
-    @discardableResult private func projectAuth(_ result: GitHubAuthResult) -> String? {
+    @discardableResult private func projectAuth(_ result: GitHubAuthResult, fromRetry: Bool = false) -> String? {
         guard let owner = authOwner else { return nil }
         let snapshot = owner.snapshot()
-        setUI { $0.keychainRetryAvailable = owner.keychainRetryDelay() != nil }
+        let storePaused: Bool = owner.keychainRetryDelay() != nil
+        if case .temporary(let reason) = result, !syncShowsKeychainRetry(reason),
+           !storePaused, let at = snapshot.retryAt, at.isFinite {
+            scheduleAuthRetry(at: at, fromRetry: fromRetry)
+        } else {
+            cancelAuthRetry()
+        }
+        setUI { (state: inout SyncUIState) -> Void in state.keychainRetryAvailable = storePaused }
         let ms = machineList()
         switch result {
         case .ready(let access):
@@ -2910,6 +2936,9 @@ final class GitHubSync {
             }
         case .temporary(let reason), .actionRequired(let reason):
             capturedAccess = nil
+            // An old transient gist retry must not compete with auth recovery.
+            retryWork?.cancel()
+            retryWork = nil
             let action: Bool
             if case .actionRequired = result { action = true } else { action = false }
             setUI {
@@ -3007,7 +3036,8 @@ final class GitHubSync {
             loginID = attempt.id; $0.prepareForGitHubLogin()
             accepted = true
         }
-        if accepted { q.async {
+        if accepted { q.async { () -> Void in
+            self.cancelAuthRetry()
             if githubKeychainIssue(forMessage: self.defaults.string(forKey: "syncLastError")) != nil {
                 self.defaults.removeObject(forKey: "syncLastError"); self.defaults.removeObject(forKey: "syncLastErrorAt")
             }
@@ -3176,10 +3206,11 @@ final class GitHubSync {
 
     func logout() {
         setUI { _ in keychainUserAction?.cancel(); loginID = nil }
-        q.async {
+        q.async { () -> Void in
             if let owner = self.authOwner {
                 let result = owner.logoutDetailed()
                 guard result.accessDisabled else { self.recordError(githubAuthMessage("storage_unavailable", language: appLang())); return }
+                self.cancelAuthRetry()
                 // Physical deletion can remain pending while the durable tombstone already
                 // disables every old ref. A fresh explicit login uses a new epoch/ref.
             }
@@ -3339,10 +3370,39 @@ final class GitHubSync {
         backoffUntil = now.addingTimeInterval(min(delay, 60 * 60))
     }
 
+    // Only q mutates this slot. A second observation of the same deadline must
+    // not keep pushing the work out (e.g. several sync requests at startup).
+    private func cancelAuthRetry() {
+        authRetry?.work.cancel()
+        authRetry = nil
+    }
+
+    private func scheduleAuthRetry(at deadline: Double, fromRetry: Bool) {
+        guard let owner = authOwner, authRetry?.at != deadline else { return }
+        cancelAuthRetry()
+        let now: Double = owner.dependencies.clock()
+        let remaining: Double = deadline - now + 0.5
+        let floor: Double = fromRetry ? 10 : 1
+        let delay: Double = remaining.isFinite ? min(600, max(floor, remaining)) : 600
+        let work: DispatchWorkItem = DispatchWorkItem { [weak self] () -> Void in
+            guard let self = self, self.authRetry?.at == deadline else { return }
+            self.authRetry = nil
+            guard self.ui.phase == .on, self.keychainRetryDelay == nil else { return }
+            self.syncBody(force: false, elapsedRetryAt: deadline)
+        }
+        authRetry = (deadline, work)
+        q.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     // One relative deadline on the existing serial sync queue; UI changes only
     // request a recheck. Stale/cancelled callbacks cannot admit another pass.
     func recheckKeychainRetry(afterWake: Bool = false) {
-        q.async { self.updateKeychainRetry(force: afterWake) }
+        q.async { () -> Void in
+            // workspaceDidWake already requests a full sync after network warmup.
+            // It re-reads retryAt, including time spent asleep.
+            if afterWake { self.cancelAuthRetry() }
+            self.updateKeychainRetry(force: afterWake)
+        }
     }
 
     private func updateKeychainRetry(fired: Bool = false, force: Bool = false) {
@@ -3375,11 +3435,63 @@ final class GitHubSync {
 
     // MARK: push + pull
 
+    private func buttonClock() -> Double {
+        authOwner?.dependencies.monotonicClock() ?? ProcessInfo.processInfo.systemUptime
+    }
+
+    // Reserve synchronously, before queueing any work, so a slow first click
+    // cannot turn subsequent clicks into a backlog on the serial queue.
+    fileprivate func reserveRefresh() -> Bool {
+        let now: Double = buttonClock()
+        let epoch: String? = authOwner?.snapshot().epoch
+        lock.lock(); defer { lock.unlock() }
+        guard _ui.phase == .on, case .idle(let previous) = refreshButton, now - previous >= 5 else { return false }
+        refreshButton = .connecting(epoch: epoch)
+        DispatchQueue.main.async { () -> Void in self.onChange?() }
+        return true
+    }
+
+    func refreshNow(reader: RemoteManualRefreshController? = nil) {
+        guard reserveRefresh() else { return }
+        finishRefresh(completion: reader?.trackRefresh())
+    }
+
+    // The controller can finish before reading, after just the GET, or after
+    // its own announcement/result writes. Complete only the missing work.
+    fileprivate func finishRefresh(unwrittenPass: UUID? = nil, completion: ((Bool) -> Void)? = nil) {
+        q.async { () -> Void in
+            self.lock.lock()
+            let button: RefreshButton = self.refreshButton
+            self.lock.unlock()
+            var readable: Bool = false
+            switch button {
+            case .idle: return
+            case .connecting:
+                self.syncBody(force: true, manualRefresh: true) { (outcome: SyncOutcome) -> Void in
+                    readable = outcome.readable
+                }
+            case .syncing:
+                if let pass = unwrittenPass, self.validatingSession?.pass == pass, self.clock() >= self.backoffUntil {
+                    _ = self.writePublisher(passId: pass)
+                }
+            }
+            self.setUI { (_: inout SyncUIState) -> Void in
+                if case .syncing(let start) = self.refreshButton { self.refreshButton = .idle(start) }
+            }
+            if let completion = completion {
+                let result: Bool = readable
+                DispatchQueue.main.async { () -> Void in completion(result) }
+            }
+        }
+    }
+
     func syncNow(force: Bool = false, mode: SyncMode = .full, deferWrite: Bool = false, passId: UUID? = nil,
-                 completion: ((SyncOutcome) -> Void)? = nil) {
-        q.async {
-            self.syncBody(force: force, allowRetry: mode == .full && !deferWrite, mode: mode, deferWrite: deferWrite, passId: passId) { outcome in
-                if let completion = completion { DispatchQueue.main.async { completion(outcome) } }
+                 manualRefresh: Bool = false, completion: ((SyncOutcome) -> Void)? = nil) {
+        q.async { () -> Void in
+            let allowRetry: Bool = mode == .full && !deferWrite
+            self.syncBody(force: force, allowRetry: allowRetry, mode: mode, deferWrite: deferWrite,
+                          passId: passId, manualRefresh: manualRefresh) { (outcome: SyncOutcome) -> Void in
+                if let completion = completion { DispatchQueue.main.async { () -> Void in completion(outcome) } }
             }
         }
     }
@@ -3538,6 +3650,7 @@ final class GitHubSync {
     }
 
     private func syncBody(force: Bool, allowRetry: Bool = true, mode: SyncMode = .full, deferWrite: Bool = false, passId: UUID? = nil,
+                          elapsedRetryAt: Double? = nil, manualRefresh: Bool = false,
                           completion: ((SyncOutcome) -> Void)? = nil) {
         var outcome = SyncOutcome.failed
         defer { completion?(outcome) }
@@ -3546,11 +3659,30 @@ final class GitHubSync {
         if observedPass != pass { sampledClock = false; observedPass = pass }; validatingSession = nil
 
         let ownedToken: String?
-        if let owner = authOwner {
-            ownedToken = projectAuth(owner.ensureAccess(reason: "sync"))
+        if manualRefresh {
+            lock.lock()
+            let button: RefreshButton = refreshButton
+            lock.unlock()
+            guard case .connecting(let epoch) = button else { return }
+            let start: Double = buttonClock()
+            defer {
+                setUI { (_: inout SyncUIState) -> Void in self.refreshButton = .syncing(start) }
+            }
+            guard ui.phase == .on, clock() >= backoffUntil else { return }
+            if let epoch = epoch, authOwner?.snapshot().epoch != epoch { return }
+            if let owner = authOwner {
+                ownedToken = projectAuth(owner.ensureAccess(reason: "manual_refresh"))
+            } else { ownedToken = nil }
+        } else if let owner = authOwner {
+            if let deadline = elapsedRetryAt {
+                ownedToken = projectAuth(owner.retryAccess(at: deadline), fromRetry: true)
+            } else {
+                ownedToken = projectAuth(owner.ensureAccess(reason: "sync"))
+            }
+        } else { ownedToken = nil }
+        if authOwner != nil {
             guard ownedToken != nil, ui.phase != .awaitingCode, clock() >= backoffUntil else { return }
         } else {
-            ownedToken = nil
             guard ui.phase == .on, clock() >= backoffUntil, clock() >= keychainBackoffUntil else { return }
         }
         let cycleAccess = capturedAccess
@@ -3558,7 +3690,8 @@ final class GitHubSync {
         if !readOnly { retryWork?.cancel(); retryWork = nil }
         transientFailure = false
         defer {
-            if allowRetry && transientFailure {
+            let hasAccess: Bool = authOwner == nil || capturedAccess != nil
+            if allowRetry, transientFailure, hasAccess {
                 let retry = DispatchWorkItem { [weak self] in self?.syncBody(force: force, allowRetry: false, mode: mode, deferWrite: deferWrite) }
                 retryWork = retry
                 q.asyncAfter(deadline: .now() + 60, execute: retry)
@@ -4692,6 +4825,7 @@ struct SyncUIState {
     /// The Settings error line: the persisted cycle error or, without one, the live
     /// Keychain issue (reason-only state). nil = no line; height and draw both use it.
     var settingsErrorText: String? {
+        if authReason == "renewing" { return githubAuthMessage("renewing", language: appLang()) }
         if let error = lastError { return presentedError(error) }
         return keychainIssue.map { githubAuthMessage($0, language: appLang()) }
     }
@@ -4711,6 +4845,7 @@ let SYNC_STALE_AFTER: TimeInterval = 30 * 60
 /// The orange line for the main screen, or nil when sync is fine / off. Revoked always shows:
 /// the totals silently lose the other computers otherwise.
 func syncWarning(_ s: SyncUIState = syncUIState(), now: Date = Date()) -> String? {
+    if s.phase == .on, s.authReason == "renewing" { return githubAuthMessage("renewing", language: appLang()) }
     if let clock = s.clockSkewWarning(language: appLang()) { return clock }
     if let issue = s.keychainIssue { return githubAuthMessage(issue, language: appLang()) }
     if let reason = s.authReason {
@@ -4768,7 +4903,8 @@ func syncSignOutHint(_ lang: String = appLang()) -> String {
 func remoteSyncErrorPresentation(_ s: SyncUIState, width: CGFloat = PANEL_W - 60) -> RemoteSettingsErrorPresentation {
     // The time belongs to the persisted error; a reason-only Keychain issue has none.
     let stamp: String = s.lastError == nil ? "" : (s.lastErrorAt.map { fmtMoment($0) + ": " } ?? "")
-    let full = s.settingsErrorText.map { message in tr("Ошибка ", "Error ") + stamp + message } ?? ""
+    let prefix: String = s.authReason == "renewing" ? "" : tr("Ошибка ", "Error ") + stamp
+    let full: String = s.settingsErrorText.map { (message: String) -> String in prefix + message } ?? ""
     return remoteSettingsErrorPresentation(full, availableWidth: Double(width)) { value in
         Double(lineWidth(CTLineCreateWithAttributedString(ctAttr(value, ctFont(10.5, .regular), cg(gray(1, 0.5))))))
     }
@@ -4927,7 +5063,7 @@ enum PanelMode: Equatable {
         return isSettings || isSounds
     }
 }
-let APP_VERSION = "3.4.8"
+let APP_VERSION = "3.4.9"
 let APP_AUTHOR = "Alex Kovalev"
 /// Poll only at one of the offered intervals. Old 1/5-minute settings migrate to 30 minutes.
 let POLL_DEFAULT: TimeInterval = 1800
@@ -5721,7 +5857,11 @@ func remoteToneColor(_ tone: String) -> NSColor {
         : (tone == "ADV_LINK" ? ADV_LINK : gray(1, 0.5))
 }
 func remoteRefreshAvailable(_ claude: LimitData, _ codex: LimitData) -> Bool {
-    displayedCardViews(claude, codex).contains { !$0.isLocal || $0.data.source != nil }
+    let frame: RemoteAccountFrame = REMOTE_ACCOUNT_FRAME ?? captureAccountFrame(claude, codex, now: Date())
+    if frame.sync.phase == .on { return true }
+    return frame.visibleViews.contains { (card: AccountView) -> Bool in
+        !card.isLocal || card.data.source != nil
+    }
 }
 func hasQuotaCards(_ claude: LimitData, _ codex: LimitData) -> Bool {
     !displayedCardViews(claude, codex).isEmpty
@@ -9914,8 +10054,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !scheduled, only == "claude", last?.0.credentialIssue == .readInteractionRequired else { return }
         }
         let now = Date().timeIntervalSince1970
+        let manual: Bool = !scheduled && !permissionRequested
+        let refreshAll: Bool = manual && only == nil
+        var handledByCodex: Bool = false
         var manualProducts = Set(["claude", "codex"])
-        if !scheduled && !permissionRequested {
+        if manual {
             let local = last ?? (LimitData(present: false), LimitData(present: false))
             let views = displayedCardViews(local.0, local.1, now: Date(timeIntervalSince1970: now))
             manualProducts = remoteManualProviderProducts(views: views, localIds: readerLocalSnapshot.snapshot().ids,
@@ -9924,13 +10067,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // Cached foreign cards cannot hide a still-local CLI login while GitHub is off.
                 manualProducts.insert("codex")
             }
-            if !(manualProducts.contains("codex") && (only == nil || only == "codex")) && (only == nil || views.contains(where: { $0.product == only && !$0.isLocal })) {
-                remoteManualRefresh?.request()
+            if let product = only {
+                let viaCodex: Bool = product == "codex" && manualProducts.contains("codex")
+                let remote: Bool = views.contains { (card: AccountView) -> Bool in
+                    card.product == product && !card.isLocal
+                }
+                if !viaCodex, remote { remoteManualRefresh?.request() }
             }
         }
         for product in ["claude", "codex"] where (only == nil || only == product) && (scheduled || manualProducts.contains(product)) {
             if product == "codex" {
-                startCodexPublisher(live: live, scheduled: scheduled, now: now)
+                handledByCodex = startCodexPublisher(live: live, scheduled: scheduled, now: now, refreshAll: refreshAll)
                 continue
             }
             var refresh = quotaState(product)
@@ -9978,39 +10125,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        if refreshAll, !handledByCodex { GitHubSync.shared.refreshNow(reader: remoteManualRefresh) }
         // Every path publishes visible state, including duplicate click, countdown and no products.
         if last == nil { render(LimitData(), LimitData()) }
         saveAutoStates()
         if !scheduled { panelCtrl.view.needsDisplay = true }
     }
 
-    private func startCodexPublisher(live: Bool, scheduled: Bool, now: Double) {
-        guard live, productEnabled("codex") else { return }
-        let coordinating = GitHubSync.shared.ui.phase == .on
-        if coordinating && !scheduled, let previous = c4LastManualRead, now - previous < 30 {
-            c4CodexManualPhase = .cooldown(Int(ceil(30 - (now - previous)))); return
+    private func startCodexPublisher(live: Bool, scheduled: Bool, now: Double, refreshAll: Bool) -> Bool {
+        guard live, productEnabled("codex") else { return false }
+        let coordinating: Bool = GitHubSync.shared.ui.phase == .on
+        if coordinating, !scheduled, let previous = c4LastManualRead, now - previous < 30 {
+            c4CodexManualPhase = .cooldown(Int(ceil(30 - (now - previous)))); return false
         }
         var refresh = quotaState("codex")
         let currentId = scheduled ? readLocalAccountIds(products: ["codex"])["codex"] : nil
-        let switched = currentId.map { c4MirroredLocalId != nil && c4MirroredLocalId != $0 } ?? false
-        if scheduled && ((coordinating && now < c4NextCoordinationRead) || (!switched && now < scheduledAt("codex"))) { return }
+        if scheduled {
+            let switched: Bool = currentId.map { (id: String) -> Bool in
+                c4MirroredLocalId != nil && c4MirroredLocalId != id
+            } ?? false
+            if coordinating, now < c4NextCoordinationRead { return false }
+            if !switched, now < scheduledAt("codex") { return false }
+        }
         let admission = refresh.admitCoordination(now: now)
+        guard case .start = admission, let ticket = refresh.flight else { return false }
+        let sharedRefresh: Bool = coordinating && refreshAll
+        // Another button pass already covers this click. Do not enqueue a fallback.
+        if sharedRefresh, !GitHubSync.shared.reserveRefresh() { return true }
         quotaStates["codex"] = refresh
-        guard case .start = admission, let ticket = refresh.flight else { return }
         if !scheduled { c4LastManualRead = now; c4CodexManualStartedAt = Date(timeIntervalSince1970: now); c4CodexManualPhase = .reading }
         // A B2 skip leaves the attempt untouched. A separate reader cadence stops
         // an already-due Auto state from rescheduling a GET every 50 milliseconds.
         c4NextCoordinationRead = coordinating ? now + 600 : 0
         let fixedInterval = interval, automatic = autoPollEnabled()
         let mirror = autoStates["codex"] ?? AutoPollState(), mirrorId = c4MirroredLocalId
-        c4PollQueue.async { [weak self] in
-            guard let self = self else { return }
+        c4PollQueue.async { [weak self] () -> Void in
+            guard let self = self else {
+                if sharedRefresh { GitHubSync.shared.finishRefresh() }
+                return
+            }
             let ids = readLocalAccountIds(products: ["codex"])
             guard let localId = ids["codex"] else {
                 _ = appendPollLog([["ev": "poll_skipped", "ts": Date().timeIntervalSince1970, "product": "codex", "reason": "no_login"]])
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { () -> Void in
                     var state = self.quotaState("codex"); _ = state.complete(ticket, retryAfter: nil); self.quotaStates["codex"] = state
-                    if !scheduled { c4CodexManualPhase = .idle; remoteManualRefresh?.request() }
+                    if !scheduled {
+                        c4CodexManualPhase = .idle
+                        if sharedRefresh { GitHubSync.shared.finishRefresh(completion: remoteManualRefresh?.trackRefresh()) }
+                        else if !refreshAll { remoteManualRefresh?.request() }
+                    }
                     self.saveAutoStates()
                 }
                 return
@@ -10020,15 +10183,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if automatic && mirrorId == localId { state.poll.interval = mirror.interval }
             if !automatic { state.poll.interval = normalizedPollInterval(fixedInterval) }
             let passId = UUID()
-            let dependencies = C4TickDependencies(clock: { Date() }, read: { callback in
-                GitHubSync.shared.syncNow(mode: .full, deferWrite: true, passId: passId) { outcome in
-                    c4PollQueue.async { callback(outcome) }
+            // Only the first coordinated read carries the click. C4's own stale
+            // session recovery remains an ordinary background read.
+            var firstRead: Bool = sharedRefresh
+            var wrote: Bool = false
+            func readForCoordination(_ callback: @escaping (SyncOutcome) -> Void) {
+                let manual: Bool = firstRead
+                firstRead = false
+                GitHubSync.shared.syncNow(mode: .full, deferWrite: true, passId: passId,
+                                          manualRefresh: manual) { (outcome: SyncOutcome) -> Void in
+                    c4PollQueue.async { () -> Void in callback(outcome) }
                 }
-            }, writeOnly: { callback in
-                GitHubSync.shared.syncNow(mode: .writeOnly, passId: passId) { outcome in
-                    c4PollQueue.async { callback(outcome) }
+            }
+            func writeForCoordination(_ callback: @escaping (SyncOutcome) -> Void) {
+                wrote = true
+                GitHubSync.shared.syncNow(mode: .writeOnly, passId: passId) { (outcome: SyncOutcome) -> Void in
+                    c4PollQueue.async { () -> Void in callback(outcome) }
                 }
-            }, save: { [weak self] value in
+            }
+            let dependencies = C4TickDependencies(clock: { () -> Date in Date() },
+                read: readForCoordination, writeOnly: writeForCoordination, save: { [weak self] (value: C4TickState) -> Bool in
                 guard let self = self, c4ProductionStore.save(value, id: localId) else { return false }
                 DispatchQueue.main.sync {
                     self.autoStates["codex"] = value.poll
@@ -10067,10 +10241,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.panelCtrl.view.needsDisplay = true
                 }
             }, fixedInterval: automatic ? nil : fixedInterval,
-               syncPhase: { GitHubSync.shared.ui.phase })
+               syncPhase: { () -> SyncPhase in
+                   if refreshAll, !coordinating { return .off }
+                   return GitHubSync.shared.ui.phase
+               })
             let controller = C4TickController(state: state, myId: GitHubSync.shared.machineId, localId: localId, dependencies: dependencies)
             self.c4ActiveController = controller
-            controller.tick(manual: !scheduled) { [weak self, weak controller] in
+            controller.tick(manual: !scheduled) { [weak self, weak controller] () -> Void in
+                if sharedRefresh { GitHubSync.shared.finishRefresh(unwrittenPass: wrote ? nil : passId) }
                 guard let self = self else { return }
                 let poll = controller?.state.poll
                 self.c4ActiveController = nil
@@ -10084,6 +10262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        return true
     }
 
     @objc func refreshNow() { doRefresh(live: true) }   // user-initiated → live Codex
@@ -11793,7 +11972,7 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
             ("healthy", SyncUIState(phase: .on, authState: "healthy", login: "fixture-account"), nil),
             ("legacy-healthy", SyncUIState(phase: .on, login: "fixture-legacy"), nil),
             ("renewing", SyncUIState(phase: .on, authState: "renewing", authReason: "renewing", keychainItemLeft: true, login: "fixture-account"),
-             en ? "Renewing GitHub sign-in automatically…" : "Автоматически продлеваем вход в GitHub…"),
+             en ? "Connecting to GitHub…" : "Подключаемся к GitHub…"),
             ("storage-locked", SyncUIState(phase: .on, authState: "temporarilyUnavailable", authReason: "locked", keychainItemLeft: true, login: "fixture-account"),
              en ? "Keychain needs permission. Click Retry Keychain access, then choose “Always Allow” in the “security” prompt" : "Связке ключей нужно разрешение. Нажмите «Повторить доступ к Связке ключей» и в окне «security» нажмите «Разрешать всегда»"),
             ("identity-pending", SyncUIState(phase: .on, authState: "temporarilyUnavailable", authReason: "identity_unavailable", keychainItemLeft: true, login: "fixture-account"),
@@ -11801,7 +11980,7 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
             ("cleanup-pending", SyncUIState(phase: .off, authState: "signedOut", authReason: "cleanup_pending", keychainItemLeft: true),
              en ? "Signed out here; secure-storage cleanup is pending. Retrying automatically." : "Вход на этом компьютере отключён; очистка хранилища ещё не завершена. Повторим автоматически."),
             ("terminal", SyncUIState(phase: .revoked, authState: "actionRequired", authReason: "lost_result", keychainItemLeft: true, login: "fixture-account"),
-             en ? "Couldn't recover the renewal result. Sign in again." : "Не удалось восстановить результат продления. Войдите заново.")
+             en ? "GitHub sign-in has expired. Sign in again." : "Вход в GitHub устарел. Войдите заново.")
         ]
         for (name, inputState, expectedCopy) in cases {
             var state = inputState

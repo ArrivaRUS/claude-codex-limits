@@ -1160,16 +1160,21 @@ final class RemoteManualRefreshController {
             showCooldown = true; onChange(); return false
         }
         guard flight == nil else { onChange(); return false }
-        let id = UUID()
-        flight = id; startedAt = now; showCooldown = false; result = .idle
+        read(trackRefresh(at: now))
+        return true
+    }
+    // A full Refresh has already been admitted by GitHubSync. Share the card
+    // feedback without scheduling a separate read or applying the reader gate.
+    func trackRefresh(at start: Date? = nil) -> (Bool) -> Void {
+        let id: UUID = UUID()
+        flight = id; startedAt = start ?? clock(); showCooldown = false; result = .idle
         onChange()
-        read { [weak self] success in
+        return { [weak self] (success: Bool) -> Void in
             guard let self = self, self.flight == id else { return }
             self.flight = nil; self.showCooldown = false
             self.result = success ? .checked(self.clock()) : .failed
             self.onChange()
         }
-        return true
     }
 }
 

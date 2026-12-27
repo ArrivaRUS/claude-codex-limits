@@ -38,6 +38,7 @@ struct GitHubAuthManifest: Codable, Equatable {
     var transition: GitHubAuthTransition?
     var cleanupRefs: [GitHubAuthRef] = []
     var retryAt: Double?
+    var serverRetryAt: Double? = nil
     var failureReason: String?
     var signedOut: Bool = false
     var failureCount: Int = 0
@@ -223,6 +224,7 @@ final class GitHubAuthOwner {
     private var manualReadCache: [GitHubAuthRef: GitHubAuthRead] = [:]
     // Optional migration writes never arm the shared store gate.
     private var optionalStoreWrite = false
+    private static let refreshRecoveryAttemptLimit = 5
     private static let securityMigrationAttemptLimit = 3
     private static let securityMigrationRetryInterval: Double = 3600
 
@@ -502,13 +504,28 @@ final class GitHubAuthOwner {
     private func usable(_ c: GitHubCredentialV2, now: Double, reason: String) -> Bool {
         reason != "unauthorized" && c.accessToken != nil && (c.accessExpiresAt == nil || now < c.accessExpiresAt!)
     }
-    private func fail(_ m: inout GitHubAuthManifest, _ reason: String, now: Double, retryAfter: Double? = nil) throws -> GitHubAuthResult {
+    private func retryBlocked(_ m: GitHubAuthManifest, now: Double, skipLocal: Bool) -> Bool {
+        if let server = m.serverRetryAt, now < server { return true }
+        guard !skipLocal, let deadline = m.retryAt else { return false }
+        return now < deadline
+    }
+    private func fail(_ m: inout GitHubAuthManifest, _ reason: String, now: Double,
+                      serverDeadline: Double? = nil, refused: Bool = false) throws -> GitHubAuthResult {
         try checkStoreAccess()
         guard try isCurrent(m) else { return .temporary("changed") }
-        m.failureCount += 1
-        let delay: Double = m.failureCount == 1 ? 60 : m.failureCount == 2 ? 300 : 600
-        let jitter = min(30, max(0, dependencies.jitter()))
-        m.retryAt = now + max(min(600, delay + jitter), retryAfter ?? 0); m.failureReason = reason
+        m.failureCount = min(max(0, m.failureCount), Int.max - 1) + 1
+        let transportFailure: Bool = reason == "response_unknown" || reason == "network_unavailable"
+        let localOnly: Bool = serverDeadline == nil && !refused
+        let fast: Bool = transportFailure && localOnly
+        let steps: [Double] = fast ? [10, 30, 60, 300, 600] : [60, 300, 600]
+        let delay: Double = steps[min(m.failureCount, steps.count) - 1]
+        let jitterLimit: Double = delay <= 30 ? 3 : 30
+        let jitter: Double = min(jitterLimit, max(0, dependencies.jitter()))
+        let localDeadline: Double = now + min(600, delay + jitter)
+        m.retryAt = max(localDeadline, serverDeadline ?? localDeadline)
+        m.serverRetryAt = serverDeadline
+        if refused, serverDeadline == nil { m.serverRetryAt = m.retryAt }
+        m.failureReason = reason
         try saveManifest(&m)
         present(m.transition == nil ? "unavailable" : "candidatePending", reason, manifest: m)
         return .temporary(reason)
@@ -518,7 +535,7 @@ final class GitHubAuthOwner {
         guard try isCurrent(m) else { return .temporary("changed") }
         // Keep both the active pointer and durable transition: later secure-store recovery
         // can still discover a late candidate. Terminal is never credential deletion.
-        m.failureReason = reason; m.retryAt = nil
+        m.failureReason = reason; m.retryAt = nil; m.serverRetryAt = nil
         try saveManifest(&m)
         present("actionRequired", reason, manifest: m)
         return .actionRequired(reason)
@@ -560,7 +577,7 @@ final class GitHubAuthOwner {
         remember(GitHubAuthRef(generation: "legacy", backend: "legacy-keychain"), in: &m)
         m.epoch = UUID().uuidString.lowercased(); m.signedOut = true
         m.active = nil; m.transition = nil; m.userID = nil; m.login = nil
-        m.failureReason = nil; m.retryAt = nil
+        m.failureReason = nil; m.retryAt = nil; m.serverRetryAt = nil
         try saveManifest(&m); pending.removeAll(); responseLock.lock(); pendingLoginResponses.removeAll(); responseLock.unlock()
         presentSignedOut(m)
     }
@@ -633,6 +650,7 @@ final class GitHubAuthOwner {
         m.transition = GitHubAuthTransition(from: previous.to, to: next, phase: "prepared", kind: "refresh", probe: probe)
         m.failureReason = issuerPostsInOperation == 0 ? nil : "candidate_renewal"
         m.retryAt = issuerPostsInOperation == 0 ? nil : now + 60
+        m.serverRetryAt = nil
         m.failureCount = 0
         try saveManifest(&m); try checkpoint("after_intent", m, next)
         if try cancelIfRequested(&m, canPublish: canPublish) { return .signedOut }
@@ -692,7 +710,7 @@ final class GitHubAuthOwner {
             if let active = m.active { remember(active, in: &m) }
             if let probe = t.probe { remember(probe, in: &m) }
             m.active = t.to; m.userID = userID; m.login = login
-            m.transition = nil; m.failureReason = nil; m.retryAt = nil; m.failureCount = 0
+            m.transition = nil; m.failureReason = nil; m.retryAt = nil; m.serverRetryAt = nil; m.failureCount = 0
             try saveManifest(&m)
             pending.removeValue(forKey: t.to)
             responseLock.lock(); pendingLoginResponses.removeValue(forKey: m.epoch); responseLock.unlock()
@@ -730,7 +748,9 @@ final class GitHubAuthOwner {
         let previousPhase = m.transition!.phase
         let previousAttempts = m.transition!.recoveryAttempts
         if recovery {
-            guard m.transition!.recoveryAttempts < 1 else { return try terminal(&m, "lost_result", canPublish: canPublish) }
+            guard m.transition!.recoveryAttempts < Self.refreshRecoveryAttemptLimit else {
+                return try terminal(&m, "lost_result", canPublish: canPublish)
+            }
             m.transition!.recoveryAttempts += 1
         }
         m.transition!.phase = "requestStarted"; try saveManifest(&m)
@@ -749,19 +769,29 @@ final class GitHubAuthOwner {
                                        now: now, previousIdentity: credential, rotating: true)
             pending[capturedRef] = candidate; capturedCandidate = candidate
         }
+        // Start the delay after the transport returns, even for a long read timeout.
+        let receivedAt: Double = dependencies.clock()
         try checkpoint("after_response", m)
         if try cancelIfRequested(&m, canPublish: canPublish) { return .signedOut }
         guard try isCurrent(m) else { return .temporary("changed") }
-        if (response.knownNotSent && response.status == 0) || [403, 429].contains(response.status) {
+        let unsent: Bool = response.knownNotSent && response.status == 0
+        let refused: Bool = response.status == 403 || response.status == 429
+        let header: String? = response.headers.first { (field: Dictionary<String, String>.Element) -> Bool in
+            field.key.lowercased() == "retry-after"
+        }?.value
+        let deadline: Double?
+        if let raw = header, let seconds = Double(raw), seconds.isFinite, seconds >= 0 {
+            let at: Double = receivedAt + seconds
+            deadline = at.isFinite ? at : nil
+        } else {
+            deadline = quotaRetryAfter(header, now: receivedAt)
+        }
+        if unsent || refused {
             m.transition!.phase = previousPhase
-            // A proven unsent attempt spends no issuer budget. A delivered 403/429
-            // following an earlier unknown result still spends its single recovery POST.
-            if response.knownNotSent && response.status == 0 {
-                m.transition!.recoveryAttempts = previousAttempts
-            }
+            // Only a proven unsent attempt refunds the durable recovery reservation.
+            if unsent { m.transition!.recoveryAttempts = previousAttempts }
             try saveManifest(&m)
-            let retry = response.headers.first { $0.key.lowercased() == "retry-after" }.flatMap { Double($0.value) }
-            return try fail(&m, "network_unavailable", now: now, retryAfter: retry?.isFinite == true ? retry : nil)
+            return try fail(&m, "network_unavailable", now: receivedAt, serverDeadline: deadline, refused: refused)
         }
         if let c = capturedCandidate {
             try checkpoint("after_parse", m)
@@ -774,8 +804,7 @@ final class GitHubAuthOwner {
         if [200, 400].contains(response.status), response.json?["error"] as? String == "bad_refresh_token" {
             return try terminal(&m, recovery ? "lost_result" : "bad_refresh_token", canPublish: canPublish)
         }
-        let retryAfter = response.headers.first { $0.key.lowercased() == "retry-after" }.flatMap { Double($0.value) }
-        return try fail(&m, "response_unknown", now: now, retryAfter: retryAfter?.isFinite == true ? retryAfter : nil)
+        return try fail(&m, "response_unknown", now: receivedAt, serverDeadline: deadline)
     }
     private func probeSettled(_ ref: GitHubAuthRef, manifest m: inout GitHubAuthManifest, now: Double) throws -> Bool {
         if m.uncertainRefs.contains(ref) {
@@ -803,7 +832,8 @@ final class GitHubAuthOwner {
         default: _ = try fail(&m, "storage_unavailable", now: now); return false
         }
     }
-    private func recover(_ m: inout GitHubAuthManifest, now: Double, canPublish: () -> Bool) throws -> GitHubAuthResult? {
+    private func recover(_ m: inout GitHubAuthManifest, now: Double, skipLocal: Bool = false,
+                         canPublish: () -> Bool) throws -> GitHubAuthResult? {
         if try cancelIfRequested(&m, canPublish: canPublish) { return .signedOut }
         guard let t = m.transition else { return nil }
         try checkStoreAccess()
@@ -815,18 +845,14 @@ final class GitHubAuthOwner {
         }
         // Every phase must consult toRef before budgets, retry gates or another POST.
         let readback = try readStore(t.to)
+        if retryBlocked(m, now: now, skipLocal: skipLocal) {
+            present("candidatePending", m.failureReason, manifest: m)
+            return .temporary(m.failureReason ?? "backoff")
+        }
         if case .ready(let c) = readback {
-            if let retryAt = m.retryAt, now < retryAt {
-                present("candidatePending", m.failureReason, manifest: m)
-                return .temporary(m.failureReason ?? "backoff")
-            }
             return try validateCandidate(c, manifest: &m, now: now, canPublish: canPublish)
         }
         if let c = pending[t.to] {
-            if let retryAt = m.retryAt, now < retryAt {
-                present("candidatePending", m.failureReason, manifest: m)
-                return .temporary(m.failureReason ?? "backoff")
-            }
             return try stage(c, manifest: &m, now: now, canPublish: canPublish)
         }
         // A helper can still be staging the consumed grant after this process
@@ -862,10 +888,6 @@ final class GitHubAuthOwner {
             return .actionRequired("login_incomplete")
         }
         guard case .missing = readback else { return try fail(&m, "storage_unavailable", now: now) }
-        if let retryAt = m.retryAt, now < retryAt {
-            present("candidatePending", m.failureReason, manifest: m)
-            return .temporary(m.failureReason ?? "backoff")
-        }
         if ["bad_refresh_token", "lost_result", "incomplete_candidate", "identity_changed"].contains(m.failureReason ?? "") {
             present("actionRequired", m.failureReason, manifest: m)
             return .actionRequired(m.failureReason!)
@@ -889,10 +911,13 @@ final class GitHubAuthOwner {
     // A readable, usable active credential always serves the pass; a failed write
     // never stops sync. Permanent failure declines this generation for good;
     // temporary failure retries at most once per interval and a bounded number of times.
-    private func resumeSecurityMigration(_ m: inout GitHubAuthManifest, now: Double, reason: String) throws -> GitHubAuthResult? {
+    private func resumeSecurityMigration(_ m: inout GitHubAuthManifest, now: Double, reason: String,
+                                         skipLocal: Bool) throws -> GitHubAuthResult? {
         let activeRead = try read(m)
         // Without a readable source there is nothing to copy; keep prior recovery.
-        guard case .ready(let c) = activeRead else { return try recover(&m, now: now, canPublish: { true }) }
+        guard case .ready(let c) = activeRead else {
+            return try recover(&m, now: now, skipLocal: skipLocal, canPublish: { () -> Bool in true })
+        }
         guard usable(c, now: now, reason: reason), !due(c, now: now) else {
             // Renewal stages its fresh generation through the same security writer.
             guard try endSecurityMigration(&m, decline: false) else { return .temporary("changed") }
@@ -992,7 +1017,13 @@ final class GitHubAuthOwner {
     func ensureAccess(reason: String, now suppliedNow: Double? = nil) -> GitHubAuthResult {
         ensureAccess(reason: reason, now: suppliedNow, manual: false)
     }
-    private func ensureAccess(reason: String, now suppliedNow: Double? = nil, manual: Bool, action: GitHubAuthUserAction? = nil) -> GitHubAuthResult {
+    // A relative timer can outlive a wall-clock rollback. Only its own local
+    // deadline has elapsed. A replacement deadline and any server gate still win.
+    func retryAccess(at deadline: Double) -> GitHubAuthResult {
+        ensureAccess(reason: "sync", manual: false, elapsedRetryAt: deadline)
+    }
+    private func ensureAccess(reason: String, now suppliedNow: Double? = nil, manual: Bool,
+                              action: GitHubAuthUserAction? = nil, elapsedRetryAt: Double? = nil) -> GitHubAuthResult {
         var result: GitHubAuthResult = .temporary("storage_unavailable")
         do {
             try withAuthLock(manual: manual, action: action) {
@@ -1023,11 +1054,13 @@ final class GitHubAuthOwner {
                     self.interactionTarget = active
                     self.manualReadCache[active] = try self.readStore(active)
                 }
+                let elapsed: Bool = elapsedRetryAt != nil && elapsedRetryAt == m.retryAt
+                let skipLocal: Bool = reason == "manual_refresh" || elapsed
                 if m.transition?.kind == "securityMigration", m.transition?.from != nil, m.transition?.from == m.active,
-                   let migrated = try self.resumeSecurityMigration(&m, now: now, reason: reason) {
+                   let migrated = try self.resumeSecurityMigration(&m, now: now, reason: reason, skipLocal: skipLocal) {
                     result = migrated; return
                 }
-                if let recovered = try self.recover(&m, now: now, canPublish: { true }) {
+                if let recovered = try self.recover(&m, now: now, skipLocal: skipLocal, canPublish: { () -> Bool in true }) {
                     if case .ready = recovered { result = recovered; return }
                     // An issuer has potentially invalidated the old access in requestStarted.
                     // Only a positively rejected refresh permits continuing a known usable access.
@@ -1060,8 +1093,13 @@ final class GitHubAuthOwner {
                     if self.usable(c, now: now, reason: reason) { result = self.ready(c, manifest: m) }
                     else { result = try self.terminal(&m, "refresh_expired", canPublish: { true }) }; return
                 }
-                if let retryAt = m.retryAt, now < retryAt {
-                    result = self.usable(c, now: now, reason: reason) ? self.ready(c, manifest: m) : .temporary("backoff"); return
+                if self.retryBlocked(m, now: now, skipLocal: skipLocal) {
+                    if self.usable(c, now: now, reason: reason) { result = self.ready(c, manifest: m) }
+                    else {
+                        self.present("unavailable", "backoff", manifest: m)
+                        result = .temporary("backoff")
+                    }
+                    return
                 }
                 let to = GitHubAuthRef(generation: UUID().uuidString.lowercased(), backend: m.active!.backend)
                 let probe = GitHubAuthRef(generation: UUID().uuidString.lowercased(), backend: m.active!.backend)
@@ -1071,7 +1109,9 @@ final class GitHubAuthOwner {
                 self.remember(probe, in: &m)
                 try self.saveManifest(&m); try self.checkpoint("after_intent", m)
                 self.present("renewing", credential: c, manifest: m)
-                result = try self.recover(&m, now: now, canPublish: { true }) ?? .temporary("storage_unavailable")
+                let recovered: GitHubAuthResult? = try self.recover(&m, now: now, skipLocal: skipLocal,
+                                                                    canPublish: { () -> Bool in true })
+                result = recovered ?? .temporary("storage_unavailable")
                 if m.failureReason == "bad_refresh_token", m.transition?.from == m.active, self.usable(c, now: now, reason: reason) {
                     result = self.ready(c, manifest: m)
                 }
@@ -1200,7 +1240,7 @@ final class GitHubAuthOwner {
                   m.epoch == access.epoch, m.active?.generation == access.generation,
                   m.transition == nil, case .ready(let c) = try self.read(m),
                   c.refreshToken == nil, c.accessToken == access.token else { return }
-            m.failureReason = "revoked"; m.retryAt = nil
+            m.failureReason = "revoked"; m.retryAt = nil; m.serverRetryAt = nil
             try self.saveManifest(&m)
             changed = true
             try? self.retireRevoked(&m)
