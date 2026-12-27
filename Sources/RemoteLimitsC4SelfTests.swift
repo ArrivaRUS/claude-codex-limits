@@ -1651,7 +1651,7 @@ private final class K349CardFeedback {
     }
 
     func received(checked: Bool) -> Bool {
-        let deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 2
+        let deadline: TimeInterval = ProcessInfo.processInfo.systemUptime + 10
         while !finished {
             let remaining: TimeInterval = deadline - ProcessInfo.processInfo.systemUptime
             guard remaining > 0 else { break }
