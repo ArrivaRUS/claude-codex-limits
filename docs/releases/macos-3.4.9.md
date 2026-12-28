@@ -15,7 +15,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `{{SHA256}}`
+DMG SHA-256: `087235ab83fccbdd382bb6608d16b5dcbddbcfff79d4321a76e077bf97996401`
 
 <!--EN-->
 **Refresh now also starts a full GitHub sync immediately.** It bypasses the app's own pause after a GitHub error, while respecting any retry deadline set by GitHub. Another click cannot start a second sync while one is running; syncs must start at least 5 seconds apart.
@@ -32,4 +32,4 @@ After a successful refresh, a card no longer says “GitHub checked” with a ti
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `{{SHA256}}`
+DMG SHA-256: `087235ab83fccbdd382bb6608d16b5dcbddbcfff79d4321a76e077bf97996401`
