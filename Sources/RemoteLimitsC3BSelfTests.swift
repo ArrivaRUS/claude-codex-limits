@@ -841,6 +841,18 @@ private func c3bC333(_ expect: C3BExpect) {
     for age in [0.0, 59, 60] {
         clock = checkedAt.addingTimeInterval(age)
         let readerPhase = reader.phase(now: clock)
+        let foreignPhase = remotePresentationManualPhase(isLocal: foreign.isLocal, manual: pollAllowed,
+            readerManual: readerPhase, now: clock)
+        let matchesAge: Bool
+        switch (readerPhase, foreignPhase) {
+        case (.checked(let resultAt), .checked(let cardAt)):
+            let live: Bool = age < 60
+            let correctResult: Bool = resultAt == checkedAt
+            let correctCard: Bool = cardAt == checkedAt
+            matchesAge = live && correctResult && correctCard
+        case (.idle, .idle): matchesAge = age == 60
+        default: matchesAge = false
+        }
         for language in ["ru", "en"] {
             let localCard = remotePresentationCard(local, sync: ReaderSyncState(phase: .on, lastReadOkAt: c3bNow()), language: language,
                 narrow: true, now: clock, timeZone: zone, manual: pollAllowed, readerManual: readerPhase)
@@ -854,13 +866,20 @@ private func c3bC333(_ expect: C3BExpect) {
             let guardCopy = language == "ru" ? "Не чаще раза в 15 минут" : "At most once per 15 minutes"
             expect(localCard.tooltip.contains(guardCopy),
                    "C3-33/Q6: \(language) local provider cooldown remains in the tooltip at reader age \(Int(age))s")
-            expect(foreignCard.statusLine == (age < 60 ? (language == "ru" ? "GitHub проверен 15:45" : "GitHub checked 15:45") : ""),
-                   "C3-33/Q6: \(language) every foreign card shows successful read for exactly 60 seconds")
+            let ordinaryLine: Bool = foreignCard.statusLine.isEmpty
+            let noProviderGuard: Bool = !foreignCard.tooltip.contains(guardCopy)
+            expect(matchesAge && ordinaryLine && noProviderGuard,
+                   "C3-33/Q6: \(language) foreign card keeps a silent reader result at age \(Int(age))s")
         }
     }
     let orphan = remotePresentationCard(foreign, sync: ReaderSyncState(phase: .on, lastReadOkAt: c3bNow()), language: "en", narrow: true,
         now: checkedAt, timeZone: zone, manual: pollAllowed)
-    expect(orphan.statusLine.isEmpty, "C3-33/Q6: provider cooldown without a reader result never fabricates GitHub checked")
+    let orphanPhase = remotePresentationManualPhase(isLocal: foreign.isLocal, manual: pollAllowed,
+        readerManual: nil, now: checkedAt)
+    let idle: Bool
+    if case .idle = orphanPhase { idle = true } else { idle = false }
+    let emptyLine: Bool = orphan.statusLine.isEmpty
+    expect(idle && emptyLine, "C3-33/Q6: provider cooldown without a reader result leaves the foreign card idle")
 }
 
 // C3-34...38 were written before the C4 UI implementation. Fixed in-memory

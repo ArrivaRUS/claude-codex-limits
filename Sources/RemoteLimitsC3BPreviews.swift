@@ -254,10 +254,28 @@ func runRemoteLimitsC3BPreviews(previewDir: URL, files: inout [String], check: (
                       && errorHits.first?.rect.height == CGFloat(error.height),
                       "C3-10 actual GitHub block grows28pt and exposes complete passive error hit " + name)
             }
-            if name.hasPrefix("c3-manual-pollAllowed-"), let foreign = visible.first(where: { !$0.isLocal }) {
-                let foreignCard = cardPresentation(foreign, narrow: view == "simple-narrow", now: now)
-                check(foreignCard.statusLine == (language == "ru" ? "GitHub проверен 15:45" : "GitHub checked 15:45"),
-                      "C3-10 provider cooldown and successful reader result coexist on separate cards " + name)
+            if name.hasPrefix("c3-manual-pollAllowed-"), let foreign = visible.first(where: { (account: AccountView) -> Bool in !account.isLocal }) {
+                let narrow: Bool = view == "simple-narrow"
+                let foreignCard = cardPresentation(foreign, narrow: narrow, now: now)
+                let foreignPhase = remotePresentationManualPhase(isLocal: foreign.isLocal, manual: phase,
+                    readerManual: readerManual, now: now)
+                let checked: Bool
+                if case .checked(let at) = foreignPhase { checked = at == c3PreviewDate("2026-10-12T15:45:00Z") }
+                else { checked = false }
+                let idle = remotePresentationCard(foreign, sync: sync, language: language, narrow: narrow,
+                    now: now, timeZone: C3_PREVIEW_ZONE, manual: .idle)
+                let emptyLine: Bool = foreignCard.statusLine.isEmpty
+                let sameTooltip: Bool = foreignCard.tooltip == idle.tooltip
+                let sameAX: Bool = foreignCard.accessibilityValue == idle.accessibilityValue
+                // A visible reader phase verifies the renderer actually forwards this card's reader result.
+                let readingLine: String = withRemoteRenderScene(frame: frame, timeZone: C3_PREVIEW_ZONE,
+                    manual: phase, readerManual: .reading) { () -> String in
+                    cardPresentation(foreign, narrow: narrow, now: now).statusLine
+                }
+                let expectedReading: String = language == "ru" ? "Читаем GitHub…" : "Reading GitHub…"
+                let forwarded: Bool = readingLine == expectedReading
+                check(checked && emptyLine && sameTooltip && sameAX && forwarded,
+                      "C3-10 local provider cooldown coexists with a silent successful read on the foreign card " + name)
             }
 
             if !settings && accounts.filter({ $0.product == "codex" && $0.state == .syncStalled }).count == 2 {
@@ -416,10 +434,28 @@ func runRemoteLimitsC3BPreviews(previewDir: URL, files: inout [String], check: (
         for view in ["simple-narrow", "simple-wide", "advanced"] {
             let presentation = remotePresentationCard(account, sync: sync, language: row.language, narrow: view == "simple-narrow",
                 now: now, timeZone: C3_PREVIEW_ZONE, manual: phase, readerManual: readerManual)
-            // 3.4.1: the cooldown row is empty — the guard has no visible countdown.
-            check(presentation.statusLine == row.text && (row.text.isEmpty || presentation.tooltip.contains(row.text))
-                  && !presentation.tooltip.contains("Retry in") && !presentation.tooltip.contains("Повтор через")
-                  && presentation.sourceLine.contains("15:43"),
+            let matchesLine: Bool = presentation.statusLine == row.text
+            let matchesDetail: Bool
+            if row.phase == "checked" {
+                let routed = remotePresentationManualPhase(isLocal: account.isLocal, manual: phase,
+                    readerManual: readerManual, now: now)
+                let checked: Bool
+                if case .checked(let at) = routed { checked = at == c3PreviewDate("2026-10-12T15:45:00Z") }
+                else { checked = false }
+                let idle = remotePresentationCard(account, sync: sync, language: row.language, narrow: view == "simple-narrow",
+                    now: now, timeZone: C3_PREVIEW_ZONE, manual: .idle)
+                let sameTooltip: Bool = presentation.tooltip == idle.tooltip
+                let sameAX: Bool = presentation.accessibilityValue == idle.accessibilityValue
+                matchesDetail = checked && sameTooltip && sameAX
+            } else {
+                let noText: Bool = row.text.isEmpty
+                let includesText: Bool = presentation.tooltip.contains(row.text)
+                matchesDetail = noText || includesText
+            }
+            let noRetryEN: Bool = !presentation.tooltip.contains("Retry in")
+            let noRetryRU: Bool = !presentation.tooltip.contains("Повтор через")
+            let keepsSource: Bool = presentation.sourceLine.contains("15:43")
+            check(matchesLine && matchesDetail && noRetryEN && noRetryRU && keepsSource,
                   "C3-10 manual scene agrees with C3-A golden " + row.phase + "/" + row.language + "/" + view)
             render("c3-manual-\(row.phase)-\(row.language)-\(view).png", language: row.language, view: view,
                 accounts: sceneAccounts(account, view: view), sync: sync, now: now, phase: phase, readerManual: readerManual)

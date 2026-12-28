@@ -898,8 +898,8 @@ private func c4ManualPhaseExpiry(_ expect: C4Expect) {
         expect(true, "C4-06 cooldown expires at30s")
     } else { expect(false, "C4-06 cooldown expires at30s") }
     if case .checked(let at)? = c4ManualPhase(.checked(C4_NOW), startedAt: nil, now: C4_NOW.addingTimeInterval(59)) {
-        expect(at == C4_NOW, "C4-06 checked still visible at59s from its result time")
-    } else { expect(false, "C4-06 checked still visible at59s") }
+        expect(at == C4_NOW, "C4-06 checked phase retains the result timestamp at 59s")
+    } else { expect(false, "C4-06 checked phase retains the result timestamp at 59s") }
     if case nil = c4ManualPhase(.checked(C4_NOW), startedAt: nil, now: C4_NOW.addingTimeInterval(60)) {
         expect(true, "C4-06 checked expires at60s")
     } else { expect(false, "C4-06 checked expires at60s") }

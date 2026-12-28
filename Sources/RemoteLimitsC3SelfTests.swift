@@ -181,19 +181,29 @@ private func c3C302(_ expect: C3Expect) {
                 expect(false, "C3-02 B8 fresh golden tooltip exists"); continue
             }
             let p = c3Presentation(v, language: g.language, narrow: narrow, now: now, manual: phase)
-            // 3.4.1: the cooldown golden row is empty — the repeat guard has no visible countdown.
             let expectedTooltip = ([g.text] + (g.phase == "pollAllowed" ? [floorExplanation] : []) + [base.tooltip])
-                .filter { !$0.isEmpty }.joined(separator: "\n")
-            expect(p.statusLine == g.text && p.sourceLine.contains("15:43"), "C3-02 B8 \(g.phase)/\(g.language)/\(narrow): exact phase; asOf unchanged")
-            expect(p.tooltip == expectedTooltip && (g.text.isEmpty || p.tooltip.contains(g.text)) && p.accessibilityValue == expectedTooltip,
-                   "C3-02 B8 \(g.phase)/\(g.language)/\(narrow): exact complete tooltip/AX, manual phase first")
+                .filter { (line: String) -> Bool in !line.isEmpty }.joined(separator: "\n")
+            let matchesLine: Bool = p.statusLine == g.text
+            let keepsSource: Bool = p.sourceLine.contains("15:43")
+            var matchesStyle: Bool = true
+            if g.phase == "checked" {
+                let sameTone: Bool = p.statusTone == base.tone
+                let sameAction: Bool = p.action == base.action
+                matchesStyle = sameTone && sameAction
+            }
+            expect(matchesLine && keepsSource && matchesStyle, "C3-02 B8 \(g.phase)/\(g.language)/\(narrow): status matches golden; asOf unchanged")
+            let matchesTooltip: Bool = p.tooltip == expectedTooltip
+            let matchesAX: Bool = p.accessibilityValue == expectedTooltip
+            expect(matchesTooltip && matchesAX, "C3-02 B8 \(g.phase)/\(g.language)/\(narrow): exact complete tooltip/AX")
             if g.phase == "checked" {
                 for age in [60.0, 61.0] {
                     let expiredAt = c3Date("2026-10-12T15:45:00Z").addingTimeInterval(age)
                     let expired = c3Presentation(v, language: g.language, narrow: narrow, now: expiredAt, manual: phase)
-                    expect(expired.statusLine.isEmpty && expired.tooltip == base.tooltip && expired.accessibilityValue == base.tooltip
-                           && !expired.tooltip.contains(g.text),
-                           "C3-02 checked expires from line/tooltip/AX at \(Int(age)) seconds, \(g.language)/\(narrow)")
+                    let emptyLine: Bool = expired.statusLine.isEmpty
+                    let ordinaryTooltip: Bool = expired.tooltip == base.tooltip
+                    let ordinaryAX: Bool = expired.accessibilityValue == base.tooltip
+                    expect(emptyLine && ordinaryTooltip && ordinaryAX,
+                           "C3-02 expired checked keeps ordinary line/tooltip/AX at \(Int(age)) seconds, \(g.language)/\(narrow)")
                 }
             }
         }
@@ -468,6 +478,11 @@ private func c3C313(_ expect: C3Expect) {
            "C3-13 known local identity retains its local card and default selection")
 }
 
+private func c3CheckedAt(_ phase: RemoteManualPhase) -> Date? {
+    guard case .checked(let at) = phase else { return nil }
+    return at
+}
+
 // C3-14 / UX B8: observe transitions through actual requests/completions, not enum fixtures.
 private func c3C314(_ root: String, _ expect: C3Expect) {
     var now = C3_NOW
@@ -478,14 +493,34 @@ private func c3C314(_ root: String, _ expect: C3Expect) {
     func text(_ lang: String = "en") -> String {
         c3Presentation(c3View(), language: lang, now: now, manual: controller.phase(now: now)).statusLine
     }
-    expect(text().isEmpty && controller.request() && completions.count == 1
-           && text() == "Reading GitHub…" && text("ru") == "Читаем GitHub…" && changes > 0,
+    func silentCard() -> Bool {
+        let emptyEN: Bool = text().isEmpty
+        let emptyRU: Bool = text("ru").isEmpty
+        return emptyEN && emptyRU
+    }
+    func silentSuccess(at expected: Date) -> Bool {
+        let at: Date? = c3CheckedAt(controller.phase(now: now))
+        let correctTime: Bool = at == expected
+        let silent: Bool = silentCard()
+        return correctTime && silent
+    }
+    func silentIdle() -> Bool {
+        guard case .idle = controller.phase(now: now) else { return false }
+        return silentCard()
+    }
+    let initiallyIdle: Bool = silentIdle()
+    let startedRead: Bool = controller.request()
+    let singleRead: Bool = completions.count == 1
+    let readingEN: Bool = text() == "Reading GitHub…"
+    let readingRU: Bool = text("ru") == "Читаем GitHub…"
+    let notified: Bool = changes > 0
+    expect(initiallyIdle && startedRead && singleRead && readingEN && readingRU && notified,
            "C3-14 request starts one injected read and publishes reading before its completion")
     guard completions.count == 1 else { return }
-    now = C3_NOW.addingTimeInterval(1)
+    let firstCompletion: Date = C3_NOW.addingTimeInterval(1)
+    now = firstCompletion
     completions[0](true)
-    expect(text() == "GitHub checked 16:00" && text("ru") == "GitHub проверен 16:00",
-           "C3-14 successful completion publishes checked using injected completion clock")
+    expect(silentSuccess(at: firstCompletion), "C3-14 successful read records its completion time and leaves the fresh card silent")
     now = C3_NOW.addingTimeInterval(18)
     // 3.4.1: the thirty-second guard still blocks the read, but shows no countdown.
     expect(!controller.request() && completions.count == 1
@@ -494,14 +529,18 @@ private func c3C314(_ root: String, _ expect: C3Expect) {
     if case .cooldown = controller.phase(now: now) { expect(true, "C3-14 guard phase is still cooldown") }
     else { expect(false, "C3-14 guard phase is still cooldown") }
     now = C3_NOW.addingTimeInterval(29.1)
-    expect(text().isEmpty, "C3-14 cooldown never renders a countdown before its boundary")
+    let cooling: Bool
+    if case .cooldown(let seconds) = controller.phase(now: now) { cooling = seconds == 1 }
+    else { cooling = false }
+    let silentCooldown: Bool = silentCard()
+    expect(cooling && silentCooldown, "C3-14 final second of cooldown has no countdown on the card")
     expect(!controller.request() && completions.count == 1, "C3-14 guard still refuses a read at 29.1 s")
     now = C3_NOW.addingTimeInterval(30)
-    expect(text() == "GitHub checked 16:00", "C3-14 thirty-second cooldown ends at its boundary")
+    expect(silentSuccess(at: firstCompletion), "C3-14 thirty-second cooldown ends at its boundary")
     now = C3_NOW.addingTimeInterval(60.999)
-    expect(text() == "GitHub checked 16:00", "C3-14 checked survives just under sixty seconds from completion")
+    expect(silentSuccess(at: firstCompletion), "C3-14 checked survives just under sixty seconds from completion")
     now = C3_NOW.addingTimeInterval(61)
-    expect(text().isEmpty && text("ru").isEmpty, "C3-14 checked clears at exactly sixty seconds from completion")
+    expect(silentIdle(), "C3-14 checked clears at exactly sixty seconds from completion")
 
     expect(controller.request() && completions.count == 2 && text() == "Reading GitHub…",
            "C3-14 expired protection permits a new read")
@@ -522,13 +561,14 @@ private func c3C314(_ root: String, _ expect: C3Expect) {
     now = C3_NOW.addingTimeInterval(93)
     expect(controller.request() && completions.count == 3, "C3-14 failed read can be retried after protection")
     guard completions.count == 3 else { return }
-    now = C3_NOW.addingTimeInterval(183)
+    let retryCompletion: Date = C3_NOW.addingTimeInterval(183)
+    now = retryCompletion
     completions[2](true)
-    expect(text() == "GitHub checked 16:03", "C3-14 slow read records actual injected completion time")
+    expect(silentSuccess(at: retryCompletion), "C3-14 slow retry clears the previous failure and records the completion time")
     now = C3_NOW.addingTimeInterval(242.999)
-    expect(text() == "GitHub checked 16:03", "C3-14 slow success retains checked for its full sixty seconds")
+    expect(silentSuccess(at: retryCompletion), "C3-14 slow success retains checked for its full sixty seconds")
     now = C3_NOW.addingTimeInterval(243)
-    expect(text().isEmpty, "C3-14 slow success expires at completion plus sixty seconds")
+    expect(silentIdle(), "C3-14 slow success expires at completion plus sixty seconds")
     let unchanged = c3Presentation(c3View(), language: "en", now: C3_NOW.addingTimeInterval(183),
                                    manual: .checked(C3_NOW.addingTimeInterval(183)))
     expect(unchanged.sourceLine == "Data from vps at 15:43",
@@ -577,9 +617,19 @@ private func c3C314(_ root: String, _ expect: C3Expect) {
             let result = sync.readSynchronously(); readResult = result; done(result)
         })
         let started = connected.request()
-        let phase = c3Presentation(c3View(), language: "en", now: C3_NOW, manual: connected.phase(now: C3_NOW)).statusLine
-        expect(started && readResult == succeeds
-               && phase == (succeeds ? "GitHub checked 16:00" : "GitHub didn't respond"),
+        let phase: RemoteManualPhase = connected.phase(now: C3_NOW)
+        let line: String = c3Presentation(c3View(), language: "en", now: C3_NOW, manual: phase).statusLine
+        let matchesRead: Bool = readResult == succeeds
+        let matchesPhase: Bool
+        let matchesLine: Bool
+        if succeeds {
+            matchesPhase = c3CheckedAt(phase) == C3_NOW
+            matchesLine = line.isEmpty
+        } else {
+            if case .failed = phase { matchesPhase = true } else { matchesPhase = false }
+            matchesLine = line == "GitHub didn't respond"
+        }
+        expect(started && matchesRead && matchesPhase && matchesLine,
                "C3-14 injected GitHub read result drives actual controller phase (success=\(succeeds))")
         expect(http.calls.count == 1 && http.calls.allSatisfy { $0.url == gistURL && $0.method == "GET" },
                "C3-14 HTTP trap: one GitHub GET, zero provider requests and zero POST/PATCH (success=\(succeeds))")
@@ -761,6 +811,7 @@ func runRemoteLimitsC3SelfTests() -> Int {
     defer { try? FileManager.default.removeItem(atPath: root) }
     c3C301(expect); c3C302(expect); c3C303(root, expect); c3C304(expect); c3C305(expect); c3C307(expect); c3C311(expect); c3C312(expect); c3C313(expect); c3C314(root, expect)
     k349TrackedCards(expect)
+    k349CheckedCards(expect)
     k349Availability(expect)
     c3Release341Cooldown(expect)
     k342ReaderFreshnessTests(root, expect)
@@ -895,9 +946,12 @@ private func k349TrackedCards(_ check: C3Expect) {
     }
     let first = controller.trackRefresh()
     let reading: Bool = cardLine() == "Reading GitHub…"
+    now = C3_NOW.addingTimeInterval(1)
     first(true)
-    let checked: Bool = cardLine() == "GitHub checked 16:00"
-    check(reading && checked && separateReads == 0, "K349-41 full pass shows reading then its success on the card with zero extra reads")
+    let checked: Bool = c3CheckedAt(controller.phase(now: now)) == now
+    let silent: Bool = cardLine().isEmpty
+    let noExtraRead: Bool = separateReads == 0
+    check(reading && checked && silent && noExtraRead, "K349-41 full pass shows reading, records success at completion and clears the line with zero extra reads")
     now = C3_NOW.addingTimeInterval(5)
     let second = controller.trackRefresh()
     first(true)
@@ -909,6 +963,63 @@ private func k349TrackedCards(_ check: C3Expect) {
     now = C3_NOW.addingTimeInterval(35)
     let admitted: Bool = controller.request() && separateReads == 1
     check(newFlight && failed && blocked && admitted, "K349-42 tracked failure supersedes old success, request still observes the 30s boundary")
+}
+
+private func k349SameCardStatus(_ checked: RemoteCardPresentation, _ idle: RemoteCardPresentation) -> Bool {
+    let line: Bool = checked.statusLine == idle.statusLine
+    let tone: Bool = checked.statusTone == idle.statusTone
+    let tooltip: Bool = checked.tooltip == idle.tooltip
+    let accessibility: Bool = checked.accessibilityValue == idle.accessibilityValue
+    let action: Bool = checked.action == idle.action
+    return line && tone && tooltip && accessibility && action
+}
+
+private func k349CheckedCards(_ check: C3Expect) {
+    let cases: [(RemoteCardState, String)] = [
+        (.stale, "ok"), (.offline, "ok"), (.serviceWait, "rate_limited"),
+        (.signInRequired, "expired"), (.signInRequired, "signed_out"), (.syncStalled, "ok"),
+        (.signedOut, "ok")
+    ]
+    var statusFailures: [String] = []
+    var revokedFailures: [String] = []
+    for language in ["ru", "en"] {
+        for narrow in [true, false] {
+            let size: String = narrow ? "narrow" : "wide"
+            for (state, status) in cases {
+                let view: AccountView = c3View(state: state, status: status)
+                let sync: ReaderSyncState
+                switch state {
+                case .signedOut: sync = ReaderSyncState(phase: .off)
+                case .syncStalled: sync = ReaderSyncState(phase: .on)
+                default: sync = ReaderSyncState(phase: .on, lastReadOkAt: C3_NOW)
+                }
+                let idle = remotePresentationCard(view, sync: sync, language: language, narrow: narrow,
+                    now: C3_NOW, timeZone: C3_ZONE, manual: .idle)
+                let checked = remotePresentationCard(view, sync: sync, language: language, narrow: narrow,
+                    now: C3_NOW, timeZone: C3_ZONE, manual: .checked(C3_NOW))
+                let hasStatus: Bool = !idle.statusLine.isEmpty
+                let matches: Bool = k349SameCardStatus(checked, idle)
+                if !hasStatus || !matches { statusFailures.append("\(state)/\(status)/\(language)/\(size)") }
+            }
+
+            let view: AccountView = c3View(state: .signedOut)
+            let sync = ReaderSyncState(phase: .revoked)
+            let expected: String = language == "ru" ? "Войдите в GitHub заново ›" : "Sign in to GitHub again ›"
+            let model = c3Presentation(view, language: language, narrow: narrow, sync: sync, manual: .checked(C3_NOW))
+            let fullLine: Bool = model.statusLine == expected
+            let idle = remotePresentationCard(view, sync: sync, language: language, narrow: narrow,
+                now: C3_NOW, timeZone: C3_ZONE, manual: .idle)
+            let checked = remotePresentationCard(view, sync: sync, language: language, narrow: narrow,
+                now: C3_NOW, timeZone: C3_ZONE, manual: .checked(C3_NOW))
+            // The narrow renderer has its own approved short form, covered by C3-26/V2.
+            let ordinaryLine: Bool = !idle.statusLine.isEmpty
+            let fitsLayout: Bool = narrow ? ordinaryLine : checked.statusLine == expected
+            let matchesIdle: Bool = k349SameCardStatus(checked, idle)
+            if !fullLine || !fitsLayout || !matchesIdle { revokedFailures.append("\(language)/\(size)") }
+        }
+    }
+    check(statusFailures.isEmpty, "K349-61 checked preserves ordinary nonempty card status, tone, tooltip, AX and action \(statusFailures)")
+    check(revokedFailures.isEmpty, "K349-60 checked keeps the revoked GitHub sign-in prompt in both layouts \(revokedFailures)")
 }
 
 private func k349Availability(_ check: C3Expect) {

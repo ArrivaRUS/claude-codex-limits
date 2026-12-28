@@ -1241,10 +1241,9 @@ func remoteAccountFrame(local: (LimitData, LimitData), localIds: [String: String
     return RemoteAccountFrame(now: now, sync: sync, allViews: all, visibleViews: visible, displayedViews: displayed)
 }
 
-private func remoteManualIsActive(_ phase: RemoteManualPhase, now: Date) -> Bool {
+private func remoteManualIsActive(_ phase: RemoteManualPhase) -> Bool {
     switch phase {
-    case .idle, .cooldown: return false
-    case .checked(let at): return (0..<60).contains(now.timeIntervalSince(at))
+    case .idle, .checked, .cooldown: return false
     default: return true
     }
 }
@@ -1289,8 +1288,6 @@ func remoteCardLine2(_ view: AccountView, state: RemoteCardState, phase: RemoteM
     func time(_ date: Date?) -> String { remoteCardTimestamp(date, now: now, timeZone: timeZone) }
     switch phase {
     case .reading: return t("Читаем GitHub…", "Reading GitHub…")
-    case .checked(let at):
-        if (0..<60).contains(now.timeIntervalSince(at)) { return t("GitHub проверен ", "GitHub checked ") + time(at) }
     // 3.4.1: the 30-second repeat guard stays, but its countdown is not shown;
     // the line falls through to the ordinary card state exactly like .idle.
     case .cooldown: break
@@ -1298,7 +1295,7 @@ func remoteCardLine2(_ view: AccountView, state: RemoteCardState, phase: RemoteM
     // The 15-minute account guard stays, but its deadline is not shown;
     // the line falls through to the ordinary card state exactly like .idle.
     case .pollAllowed: break
-    case .idle: break
+    case .idle, .checked: break
     }
     var machine = remoteStatusMachine(view)
     if let limit = machineLimit, machine.count > max(0, limit) {
@@ -1369,7 +1366,7 @@ func remoteCardPresentation(_ view: AccountView, sync: ReaderSyncState, language
     if case .failed = manual, state == .syncStalled || state == .signedOut { phase = .idle }
     else { phase = manual }
     var line2 = remoteCardLine2(view, state: state, phase: phase, lang: language, wide: !narrow, now: now, timeZone: timeZone)
-    let activeManual = remoteManualIsActive(phase, now: now)
+    let activeManual = remoteManualIsActive(phase)
     if state == .signedOut, sync.phase == .revoked, !activeManual { line2 = t("Войдите в GitHub заново ›", "Sign in to GitHub again ›") }
     let tone: String, badge: String
     switch state {
