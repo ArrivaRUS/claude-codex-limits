@@ -2643,7 +2643,7 @@ func githubAuthMessage(_ reason: String, language: String) -> String {
     case "credential_too_large": return english ? "Couldn't save sign-in: the Keychain command exceeds 2048 bytes." : "Не удалось сохранить вход: команда Связки ключей превышает 2048 байт."
     case "unreachable": return english ? "No access to Keychain. Click Retry Keychain access." : "Нет доступа к Связке ключей. Нажмите «Повторить доступ к Связке ключей»."
     case "response_unknown", "network_unavailable", "backoff":
-        return english ? "No reply from GitHub. Retrying; or click Refresh." : "GitHub не ответил. Повторяем, можно нажать «Обновить»."
+        return english ? "No reply from GitHub. Retrying; or click Refresh." : "GitHub не ответил. Повторяем сами или по кнопке."
     case "identity_unavailable", "candidate_unauthorized", "login_pending": return english ? "Sign-in is saved; waiting for GitHub verification." : "Вход сохранён; ждём проверки GitHub."
     default: return english ? "Sign-in is temporarily unavailable; retrying automatically." : "Вход временно недоступен; повторим автоматически."
     }
@@ -11146,7 +11146,7 @@ if CommandLine.arguments.contains("--subscriptions-selftest") {
     check(runRemoteLimitsC3BSelfTests() == 0, "C3 remote-limits model selftests (part B)")
     for lang in ["ru", "en"] {
         let en: Bool = lang == "en"
-        let retry: String = en ? "No reply from GitHub. Retrying; or click Refresh." : "GitHub не ответил. Повторяем, можно нажать «Обновить»."
+        let retry: String = en ? "No reply from GitHub. Retrying; or click Refresh." : "GitHub не ответил. Повторяем сами или по кнопке."
         let connecting: String = en ? "Connecting to GitHub…" : "Подключаемся к GitHub…"
         let expired: String = en ? "GitHub sign-in has expired. Sign in again." : "Вход в GitHub устарел. Войдите заново."
         let cases: [(String, String)] = [("response_unknown", retry), ("network_unavailable", retry),
