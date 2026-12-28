@@ -13,7 +13,7 @@
 
 macOS 13+, Apple Silicon. Этот выпуск получает пометку Latest. Linux без изменений — 0.5.2.
 
-DMG SHA-256: `{{SHA256}}`
+DMG SHA-256: `0e99115e044fed17cda90687102efbe4728934303575e5b859bccb201a4357b5`
 
 <!--EN-->
 **Refresh now also starts a full GitHub sync immediately.** It bypasses the app's own pause after a GitHub error, while respecting any retry deadline set by GitHub. Another click cannot start a second sync while one is running; syncs must start at least 5 seconds apart.
@@ -28,4 +28,4 @@ The message “Renewal response is unavailable; checking saved sign-in.” is no
 
 macOS 13+, Apple Silicon. This release is marked Latest. Linux is unchanged at 0.5.2.
 
-DMG SHA-256: `{{SHA256}}`
+DMG SHA-256: `0e99115e044fed17cda90687102efbe4728934303575e5b859bccb201a4357b5`
